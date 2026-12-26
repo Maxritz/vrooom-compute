@@ -123,7 +123,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", nargs="+", required=True, help="files or directories of .gguf")
     ap.add_argument("--device-bench", default="", help="path to npu_prefill_bench")
-    ap.add_argument("--llama-bench", default="", help="path to llama-bench (CPU)")
+    ap.add_argument("--llama-bench", default="",
+                    help="llama-bench path, or a comma-separated list of label=path pairs. More than one "
+                         "engine matters here: the plain llama.cpp fork and openset-llm (the fork plus "
+                         "its patches and kernels) are different reference points for the same weights")
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--depth", type=int, default=0, help="llama-bench KV depth for tg")
@@ -150,26 +153,47 @@ def main():
     emit(f"threads={a.threads}, device ISA forced to AVX2 (Zen 3), llama-bench depth={a.depth}, "
          f"device reps={a.reps}")
     emit()
-    emit("| model | size | engine | pp128 tok/s | pp512 tok/s | tg32 tok/s |")
+    cpus = []
+    for item in [x for x in a.llama_bench.split(",") if x.strip()]:
+        if "=" in item:
+            label, path = item.split("=", 1)
+        else:
+            label, path = os.path.basename(os.path.dirname(os.path.dirname(item))) or "CPU", item
+        cpus.append((label.strip(), path.strip()))
+    if not cpus:
+        cpus = [("CPU", "")]
+
+    emit("| model | size | engine | pp128 tok/s | pp512 tok/s | tg tok/s |")
     emit("|---|---:|---|---:|---:|---:|")
     summary = []
     for m in models:
         name = os.path.basename(m)
         size = f"{os.path.getsize(m) / 1048576:.0f} MiB"
         dev = device_bench(a.device_bench, m, a.reps, a.threads)
-        cpu = cpu_bench(a.llama_bench, m, a.reps, a.threads, a.depth)
+        cpu = cpu_bench(cpus[0][1], m, a.reps, a.threads, a.depth)
         emit(f"| {name} | {size} | NPU device | "
              f"{dev.get('pp128', 0):.1f} | {dev.get('pp512', 0):.1f} | {dev.get('tg1', 0):.1f} |"
              if "error" not in dev else f"| {name} | {size} | NPU device | — | — | — |")
-        emit(f"| | | CPU ({a.threads} threads) | "
+        emit(f"| | | {cpus[0][0]} | "
              f"{cpu.get('pp128', 0):.1f} | {cpu.get('pp512', 0):.1f} | {cpu.get('tg32', 0):.1f} |"
-             if "error" not in cpu else f"| | | CPU ({a.threads} threads) | — | — | — |")
-        if "error" not in dev and "error" not in cpu:
-            emit(f"| | | **NPU / CPU** | {ratio(dev.get('pp128'), cpu.get('pp128'))} | "
-                 f"{ratio(dev.get('pp512'), cpu.get('pp512'))} | {ratio(dev.get('tg1'), cpu.get('tg32'))} |")
+             if "error" not in cpu else f"| | | {cpus[0][0]} | — | — | — |")
+        extra = {}
+        for label, path in cpus[1:]:
+            r = cpu_bench(path, m, a.reps, a.threads, a.depth)
+            extra[label] = r
+            if "error" in r:
+                emit(f"| | | {label} | — | — | — |")
+            else:
+                emit(f"| | | {label} | {r.get('pp128', 0):.1f} | {r.get('pp512', 0):.1f} | "
+                     f"{r.get('tg32', 0):.1f} |")
+        for label, r in [("NPU / " + cpus[0][0], cpu)] + [("NPU / " + k, v) for k, v in extra.items()]:
+            if "error" in dev or "error" in r:
+                continue
+            emit(f"| | | **{label}** | {ratio(dev.get('pp128'), r.get('pp128'))} | "
+                 f"{ratio(dev.get('pp512'), r.get('pp512'))} | {ratio(dev.get('tg1'), r.get('tg32'))} |")
         summary.append((name, dev, cpu))
         emit()
-        for who, r in (("NPU device", dev), ("CPU", cpu)):
+        for who, r in ([("NPU device", dev)] + [(cpus[0][0], cpu)] + list(extra.items())):
             if "error" in r:
                 emit(f"note: {who} could not run {name}: {r['error']}")
         if any("error" in x for _, d, c in summary[-1:] for x in (d, c)):
@@ -177,9 +201,10 @@ def main():
 
     emit()
     emit("Reading the table: the device numbers are weights-only (no attention, norms, SSM state or")
-    emit("sampling), so they bound what a full engine would reach on that path; the CPU numbers")
-    emit("include everything. Decode (tg) is bandwidth-shaped, prefill (pp) is compute-shaped, which")
-    emit("is why the device wins one and ties the other.")
+    emit("sampling), so they are an upper bound on what a full device engine would reach; every CPU")
+    emit("number includes the whole model. Compare against **openset-llm**, not against the plain")
+    emit("fork: the fork is llama.cpp with its own ternary path, while the engine is what these")
+    emit("weights are meant to run on, and it is the harder reference of the two.")
 
     if a.out:
         with open(a.out, "w") as f:

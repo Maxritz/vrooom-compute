@@ -269,17 +269,21 @@ run with `NPU_ISA_AVX2=1`, which forces the `vpmaddubsw` fold and disables the `
 dispatch; the CPU engine is llama.cpp built `-mavx2 -mfma -mf16c` (no AVX-512 anywhere). Same
 box, same 2 threads, same model file. CPU figures are `llama-bench`, 2–3 reps.
 
-| workload | CPU engine `pp/tg` | Virtual NPU (weights only) | ratio |
+| workload | plain CPU fork `pp/tg` | Virtual NPU (weights only) | ratio |
 |---|---:|---:|---:|
 | decode, 1 token per pass | **21.8 – 23.2 t/s** | **25.8 – 34.2 t/s** (median 32.8) | **1.4 – 1.5x** |
 | prefill pp128 | 72.2 t/s | 70.2 – 76.6 t/s (median 75.6) | ~1.05x |
 | prefill pp512 | 64.6 t/s | 72.4 – 78.9 t/s (median 74.7) | ~1.16x |
 
 The NPU column excludes attention, norms, RoPE, the SSM state update and sampling, which the CPU
-column includes. For decode those are a few percent, so the **decode win is real: the device's
-weight stream runs ~1.5x the engine's**. For prefill the omission is not small — attention grows
-with prompt length — so read the pp rows as *parity at best*, and the honest claim is that the
-CPU engine's prefill and this device's prefill kernels are the same speed on this ISA.
+column includes. For decode those are a few percent.
+
+**This table has since been corrected: the CPU column is not the engine.** It is `llama-bench` from a
+plain PrismML fork build, without openset-llm's patches or kernels. Built properly, the engine does
+the same file at **153.8 / 163.8 / 34.2 t/s** (pp128 / pp512 / tg32, §12), so the device's real
+position is **0.59x / 0.47x / 0.86x of the engine** -- behind on all three, not at parity. The rows
+above are kept because they still measure the fork, which is what the device's kernels are in fact
+faster than; that is just not the opponent that matters.
 
 ### 6.1 Where the prefill ceiling comes from, measured
 
@@ -904,28 +908,92 @@ work to run a K-quant model end to end is on the loader, not the kernel: the dec
 walks tensors as ternary panels only, so the format view has to be stored per tensor and the
 projection path dispatched through `gemv_any` / `q4k_panel16`.
 
-## 12. Next steps, in order of expected payoff
+## 12. The engine, built here, as the reference the device is measured against
 
-Revised by §5.5, §6, §8 and §9: decode is bandwidth-bound and the device wins there; prefill is
-compute-bound and at parity; the scheduling shape (a ticket per work item, one instance per core) is
-now worth more than any remaining kernel micro-optimisation; and the context limit is a cache-size
-problem, not a kernel problem.
+Every "NPU beats CPU" number in this report before now was against `llama-bench` from a **plain**
+PrismML fork build. That is the wrong opponent. These weights are meant to run on **openset-llm**,
+which is that fork plus ten patches and a set of hand-written kernels (`kernels/ptq1-*.inc`,
+`x1-q4k.inc`, `attn-fast.inc`, `kvq.h`), and on the same file and the same two threads it is
+**2.0x the plain fork on prefill and 1.5x on decode**. It is now built and running on this machine,
+so the device can be measured against it: `npu/scripts/build_engine.sh` (fetch the pinned fork SHA,
+apply the engine's patches and kernels, build `llama-bench` / `llama-cli`; it deliberately does not
+run the engine's `install.sh`, which insists on downloading a model from Hugging Face first).
 
-1. **Long context end to end**: int4 K + int8 V per §9.2 (2.67x at 0.84 % error), then a real 32k
+Engine built: fork `e3de715` + patches 0001-0010, `GGML_NATIVE=ON`, 2 threads, Bonsai 2B PTQ1_0.
+The AVX-512 kernels are compiled out on this Zen 3 box (`#if defined(__AVX512F__)`), so this is the
+engine's own 256-bit path (`ptq1-avx2.inc`) -- the same ISA class as the device.
+
+**Three-way, one file, one box, serial, 2 threads, 3 reps (tok/s):**
+
+| engine | pp128 | pp512 | tg32 |
+|---|---:|---:|---:|
+| NPU device (weights only) | 90.5 | 77.7 | 29.5 |
+| **openset-llm** (whole model) | **153.8** | **163.8** | **34.2** |
+| plain llama.cpp fork (whole model) | 76.9 | 65.1 | 22.8 |
+| NPU / openset-llm | 0.59x | 0.47x | 0.86x |
+| NPU / plain fork | 1.18x | 1.19x | 1.29x |
+
+The device beats the plain fork on paper and **loses to the engine on every column, while doing less
+work** -- its numbers contain no attention, no norms, no delta-net state and no sampling, and the
+engine's contain all of it. The earlier 1.09x/1.22x/1.28x in §7.1 was flattering for exactly one
+reason: the opponent was the fork without its kernels.
+
+Two device-side numbers say where the loss is:
+
+- **Prefill does not amortise.** pp128 90.5 vs pp512 77.7 -- a longer prompt is *slower per token*,
+  so the device is paying for every weight pass once per token. The engine's pp512 (163.8) is 6 %
+  *above* its pp128: it is reusing each weight block across the whole batch. This is the panel tile
+  width, and it is the single biggest gap in the table (0.47x).
+- **Decode is the closest column (0.86x) and that is where the format work belongs.** At 1.75 bpw a
+  decode step on this box is one streaming pass over 429 MB; the device's 29.5 tok/s and the
+  engine's 34.2 are both bounded by that, which is why the device's 19.2 GB/s panel kernel reaches
+  86 % of a full engine here but only 47 % at prefill.
+
+Run-to-run spread on this 2-vCPU box is real and must be quoted with any of these numbers: the
+device's pp128 came out 75.0 / 90.5 / 80.3 across three separate runs with everything else held
+fixed (+-20 %), the engine's stayed inside 6 %. Conclusions are drawn from the ordering and the
+per-column ratios, not from any single cell.
+
+What to copy, in order (the engine's source is the specification, and it is checked out next to the
+device kernels):
+
+1. **The prefill tile.** `kernels/ptq1-panel.inc` + `PTQ1P_KC=20`, 16 rows x 8 tokens per weight
+   pass. The device already has `pack_ternary_panels` and a `maddubs` fold, so this is a retiling
+   of an existing kernel, not a new format.
+2. **Row-split inside a decode step** (patch 0001 also splits single-row `GET_ROWS`/`CONCAT` across
+   threads). At M=1 there is one row of work per tensor and the device still runs it on one worker.
+3. **K6 fusions** (patch 0002): the decode graph's recurrent-state and norm/GLU/sign chains are
+   bit-identical data moves the device still performs separately.
+4. **X1/X2 multi-stream** (patches 0003/0004): several streams per weight pass, which the device
+   cannot do until it has a scheduler that admits two tokens into one panel pass.
+
+## 13. Next steps, in order of expected payoff
+
+Revised by §5.5, §6, §8, §9 and §12: decode is bandwidth-bound and the device is at 0.86x of the real
+engine there; prefill is compute-bound and the device is at 0.47x, because its prefill does not
+amortise weights across the prompt. The engine -- built and measured here -- is the reference from now
+on, and its kernel sources are the specification for closing both gaps.
+
+1. **Retile the ternary prefill kernel to the engine's panel** (§12): 16 rows x 8 tokens per weight
+   pass, `ptq1-panel.inc` as the specification. The device loses 0.53x of prefill throughput to tile
+   width alone and already has the panel packing and the `maddubs` fold to build on.
+2. **Row-split at M=1**: one row of work per tensor in decode, currently one worker. Patch 0001 does
+   this for `GET_ROWS`/`CONCAT` in a few dozen lines.
+3. **Long context end to end**: int4 K + int8 V per §9.2 (2.67x at 0.84 % error), then a real 32k
    run. The cache now exists; what is missing is the measurement that turns it into a latency number
    rather than a fit-in-memory claim.
-2. **Attention sinks + a recent-token window** in `evict_to` (§9.3), the two mechanisms that would
+4. **Attention sinks + a recent-token window** in `evict_to` (§9.3), the two mechanisms that would
    make eviction usable at ratios below 75 %.
-3. **1.75 bpw repack** (10 trits per 16-bit word instead of 2 bits) — a straight 12 % off the
+5. **1.75 bpw repack** (10 trits per 16-bit word instead of 2 bits) — a straight 12 % off the
    bandwidth-bound case, and the only change that helps single-stream decode.
-4. **R-row panel kernel** (Veltra `ptq1a`-style): one activation broadcast per panel instead of per
+6. **R-row panel kernel** (Veltra `ptq1a`-style): one activation broadcast per panel instead of per
    row, 8 rows x 4 planes in flight. This is the CPU spelling of a cooperative-matrix tile; it is
    second because §5.1 suggests the remaining limit is the load/convert stream rather than the
    instruction count, so the gain may again be smaller than the op count implies.
-5. **8-token tree verification** rather than linear speculation: at 2.05x projected for 90 %
+7. **8-token tree verification** rather than linear speculation: at 2.05x projected for 90 %
    acceptance, the token dimension is currently the cheapest throughput available.
-6. **A full decoder on the NPU** for a plain dense model, so the comparison is end-to-end rather
+8. **A full decoder on the NPU** for a plain dense model, so the comparison is end-to-end rather
    than a projection. Needs a model that actually loads (see caveat above).
-7. **Prefix checkpoints** (§9.6): keep the 6 attention layers' cache plus the O(1) delta-net state
+9. **Prefix checkpoints** (§9.6): keep the 6 attention layers' cache plus the O(1) delta-net state
    across turns, so a repeated 8K prefix costs 0 instead of 110 s. Blocked on a real decoder.
-8. Revisit the `qwen35` hybrid blocks if the Bonsai family stays interesting.
+10. Revisit the `qwen35` hybrid blocks if the Bonsai family stays interesting.
