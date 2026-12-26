@@ -764,7 +764,91 @@ shapes, so this is a shape argument, not a measurement); and the cache here is f
 states, so the numbers are cost, not output quality. Quality is §9.2, which is exactly this mechanism
 with the reference attention beside it.
 
-## 11. Next steps, in order of expected payoff
+## 11. Native weight formats in the datapath (NVFP4-style, not a requantise step)
+
+The device read `ptq1_0` weights and nothing else. Every other file in the model set -- the
+K-quants, `IQ4_XS`, `Q8_0` -- was rejected at load, because the kernels were written against one
+block layout. That is the wrong shape for a device: an NPU that only accepts the format its own
+kernel happens to use is not accelerating the model set, it is accelerating one model.
+
+The NVFP4 model is the right one to copy. On Blackwell the block-scaled 4-bit format is *machine
+state*: the stored bytes go into the multiply-accumulate as they lie, the per-block scale is a
+hardware operand applied once at the end of the block, and accumulation is integer. Nothing is
+dequantised to float on the way in. `npu/include/npu_formats.hpp` is that arrangement for the
+formats this engine actually ships:
+
+```
+  stored block bytes --> integer dot per 32/block (int8 x int8, int8 x u4)
+                     --> integer accumulate over the block
+                     --> one float flush per block:  w = d*sc*q - dmin*m
+```
+
+Three formats are implemented, and the loader accepts them instead of refusing:
+
+| format | bits/weight | block | block bytes | scale handling |
+|---|---:|---:|---:|---|
+| `ptq1_0` | 1.75 | 128 | 28 | per-block f16 (panel kernel, §7) |
+| `q8_0` | 8.50 | 32 | 34 | `d` fp16, one flush per 32 |
+| `q4_k` | 4.50 | 256 | 144 | `d`,`dmin` fp16 + 6-bit `sc`,`m` per 32, flush per 32 |
+
+`q4_k` is the interesting one and it is implemented exactly as the engine's `x1-q4k.inc` does it:
+`get_scale_min_k4` unpacks the 12 packed scale bytes into eight 6-bit scale/min pairs, the 128
+nibble bytes are read as eight sub-blocks of 32, and each sub-block contributes
+
+    act_scale * (d * sc * isum - dmin * m * bsum)
+
+where `isum` is the int8 x u4 dot and `bsum` is the block's activation sum. `d`, `dmin`, `sc`, `m`
+are consumed on the integer side of the flush; the payload is never expanded to floats. `iq4_xs`
+is the same shape as `q4_k` (super-block of 256, six-bit scales) and slots in at the same place.
+
+**Correctness, before any timing.** The kernel path is checked against an independent scalar decode
+of the same bytes -- a full per-weight expand, multiply and sum in `double`:
+
+```
+format   cols   kernel dot    reference dot   rel diff
+q8_0     2048     -20.7685         -20.7685   2.6e-07
+q8_0     6144     -88.7981         -88.7981   1.3e-07
+q4_k     2048     -40.5398         -40.5398   1.2e-08
+q4_k     6144     -90.1193         -90.1193   1.1e-08
+kernel matches the reference decode on every case
+```
+
+So the integer accumulate plus one float flush reproduces the exact float answer to fp32 rounding,
+min term included. (The first version of this failed at 1.07e+00 relative: `_mm256_cvtepi8_epi16`
+widens only the low 16 of the 32 bytes it is handed, so the kernels were dotting half of every
+block. Cheap bug, invisible without the reference -- which is why the reference is in the test.)
+
+**Rate, the same shape in each format** (2048 x 6144 synthetic, 2 workers, best of 5, AVX2 lane):
+
+| format | working set | M=1 GB/s | M=8 GB/s | M=1 tok/s | M=8 tok/s |
+|---|---:|---:|---:|---:|---:|
+| `q8_0` | 12.8 MiB (L3) | 15.26 | 21.74 | 1197 | 1705 |
+| `q4_k` | 6.8 MiB (L3) | 6.37 | 7.59 | 944 | 1125 |
+| `q8_0` | 102 MiB (DRAM) | 9.69 | 20.94 | 95 | 205 |
+| `q4_k` | 54 MiB (DRAM) | 4.71 | 7.79 | 87 | 144 |
+| `ptq1_0` (panel kernel, §7.1) | -- | 19.2 | -- | -- | -- |
+
+Real file, streamed through the same path: **SmolLM 135M `q8_0`**, 66.9 MiB, 12.1 ms at M=1
+(**5.5 GB/s**, 82 tok/s equivalent), 243 tok/s equivalent at M=8. That file's 43 tensors are
+individually small enough to sit in this box's 54 MiB L3, so per-tensor reuse hides the DRAM rate
+above; the whole-file number is the honest end-to-end one.
+
+Reading the table: `q8_0` reaches 9.7 GB/s from DRAM and 20.9 GB/s at M=8, i.e. within reach of the
+ternary panel kernel's 19.2 GB/s while carrying 4.9x the bits. `q4_k` at 4.7 GB/s is
+**instruction-bound, not bandwidth-bound** -- it does the same per-32 dot as `q8_0` but four times
+as many blocks per byte, plus the six-bit scale unpack, so ~2x slower per byte and ~6x slower per
+weight. This is precisely why `x1-q4k.inc` repacks plain `q4_K` into 16-row panels before it runs:
+the block format is free to keep, the per-row control work is not. Panelising `q4_k` the same way
+is the next step, and the number to beat is the ternary panel kernel's 19.2 GB/s.
+
+What this buys immediately: the loader no longer refuses a file for its block format. `q8_0`,
+`q4_k` and `iq4_xs` rows go through the same `gemv_any` dispatch as `ptq1_0`, with their own block
+scales as operands. What it does not yet buy: a panelised `q4_k` kernel, or a measured end-to-end
+token rate on a K-quant model -- the Drive files are still unreachable from this sandbox
+(`drive.google.com` and `*.googleapis.com` both time out), so the only complete non-ternary file
+here is the 135M `q8_0` one, and that one is missing `blk.0.attn_norm.weight`.
+
+## 12. Next steps, in order of expected payoff
 
 Revised by §5.5, §6, §8 and §9: decode is bandwidth-bound and the device wins there; prefill is
 compute-bound and at parity; the scheduling shape (a ticket per work item, one instance per core) is

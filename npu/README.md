@@ -128,3 +128,10 @@ Activation quantisation error vs exact f32, same ternary weights: int8 per 32 �
 **int8 per 128 (shipping) → 1.67 %**, int16 per 128 → **0.006 %** at zero bandwidth cost.
 rot4 (rotation + 4-bit) cannot compose with ternary weights — a rotated ternary matrix is dense —
 so it is a 4-bit weight format: 2x the bytes, ~16 tok/s instead of 32.8. See `TERNARY_REPORT.md` §8.
+
+**Weight formats.** Weights are read in the block format they are stored in, NVFP4-style: integer dot
+per block, integer accumulate, one float flush per block against the block's own scale. `ptq1_0`,
+`q8_0` and `q4_k` are implemented in `include/npu_formats.hpp` and dispatched through `gemv_any`, so
+the loader does not reject a file for its block layout. Kernel output is checked against a scalar
+`double` decode of the same bytes (<=2.6e-7 relative) by `npu_formats_bench`, which also reports the
+per-format streaming rate -- see `TERNARY_REPORT.md` §11.

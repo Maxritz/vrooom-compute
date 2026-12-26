@@ -23,7 +23,12 @@ enum class GGMLType : std::uint32_t {
     Q4_0  = 2,
     Q4_1  = 3,
     Q8_0  = 8,
+    Q2_K  = 10,
+    Q3_K  = 11,
+    Q4_K  = 12,
+    Q5_K  = 13,
     Q6_K  = 14,
+    Q8_K  = 15,
     BF16  = 30,
     PTQ1_0 = 143,
 };
@@ -35,7 +40,12 @@ inline const char* ggml_type_name(GGMLType t) noexcept {
         case GGMLType::Q4_0:   return "q4_0";
         case GGMLType::Q4_1:   return "q4_1";
         case GGMLType::Q8_0:   return "q8_0";
+        case GGMLType::Q2_K:   return "q2_k";
+        case GGMLType::Q3_K:   return "q3_k";
+        case GGMLType::Q4_K:   return "q4_k";
+        case GGMLType::Q5_K:   return "q5_k";
         case GGMLType::Q6_K:   return "q6_k";
+        case GGMLType::Q8_K:   return "q8_k";
         case GGMLType::BF16:   return "bf16";
         case GGMLType::PTQ1_0: return "ptq1_0";
     }
