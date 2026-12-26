@@ -954,15 +954,31 @@ device's pp128 came out 75.0 / 90.5 / 80.3 across three separate runs with every
 fixed (+-20 %), the engine's stayed inside 6 %. Conclusions are drawn from the ordering and the
 per-column ratios, not from any single cell.
 
-**The unpack is done per token, and hoisting it is worth 2.1x.** Measured
-(`npu/src/npu_unpack_bench.cpp`, same bytes, same ISA, only loop order differs): pulling the four
-2-bit plane extractions out of the token loop and holding them in registers while the tile's tokens
-run gives **1.80x at M=1, 2.73x at M=2, 2.17x at M=8, 1.89x at M=16** -- bit-identical output
-(rel 0.0), no format change, no extra memory. It wins even at M=1, which says part of the cost is
-codegen (reloading the code word and re-deriving planes inside the token loop), not just repeated
-work. The absolute rates in that bench are cache-resident and meaningless; only the ratios are the
-result. This is the concrete content of step 1 below: at 2.1x on a 139 GMAC/s ceiling, the device's
-prefill lands at ~290 GMAC/s, i.e. engine parity, from a loop reorder alone.
+**Correction: the trit unpack is already hoisted, and the 2.1x from the harness does not transfer.**
+`npu/src/npu_unpack_bench.cpp` measured unpack-in-the-token-loop against unpack-into-registers at
+1.80-2.73x. Reading `NPU_ACT128_ROW_LOOP` afterwards shows the device *already* computes `p0..p3`
+once per block and runs the token loop against those registers -- the harness's "before" shape was one
+the device never had. The ratio is real for those two shapes and worth nothing here. The lesson is
+the ordinary one: a kernel harness only measures what it actually contains, and this one was written
+from an assumption about the source instead of from the source.
+
+What the macro does show is where the row loop is: **`for r in row0..row1` is the outer loop, one row
+at a time, and the activation block `acts[t * astride + b]` is re-loaded for every row.** Sixteen rows
+in a panel would load it once and serve sixteen, which is exactly what the engine's `PTQ1P` panel
+does. Two costs sit on that loop and neither is the unpack:
+
+1. **Activation re-load per row** -- `NT x 128 B` per block, reused once. Row-panelling divides it by
+   the panel height. Expected gain if loads are a third of the time: 1.3-1.5x. Unmeasured.
+2. **The float flush is per block, not per row** -- `cvtepi32_ps` + `broadcast_ss` + `fmadd` + a bias
+   add, per token, for every 128 weights. That is ~4 float ops on top of ~11 integer ops, i.e. a
+   third of the loop, and it is the likeliest source of the 2.2x gap to the engine's 308 GMAC/s.
+   Collapsing it needs integer accumulation across blocks with the per-block scale folded in as
+   fixed point, then one float flush per row. Unmeasured, and the larger of the two.
+
+So the honest position after this detour: the 139 -> 308 GMAC/s gap is still open, the retile is still
+the lever, and the specific thing to build is the row-panelled loop with a per-row flush rather than a
+per-block one. Nothing in the report's §13 ordering changes; the estimate for step 1 is now 1.3-2.0x
+rather than 2.1x, and it is still unmeasured.
 
 What to copy, in order (the engine's source is the specification, and it is checked out next to the
 device kernels):
