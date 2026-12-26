@@ -818,35 +818,68 @@ min term included. (The first version of this failed at 1.07e+00 relative: `_mm2
 widens only the low 16 of the 32 bytes it is handed, so the kernels were dotting half of every
 block. Cheap bug, invisible without the reference -- which is why the reference is in the test.)
 
-**Rate, the same shape in each format** (2048 x 6144 synthetic, 2 workers, best of 5, AVX2 lane):
+**Rate, the same shape in each format** (2048 or 16384 x 6144 synthetic, 2 workers, best of 9,
+AVX2 lane; the working set is chosen to land either inside or well outside this box's 54 MiB L3):
 
-| format | working set | M=1 GB/s | M=8 GB/s | M=1 tok/s | M=8 tok/s |
-|---|---:|---:|---:|---:|---:|
-| `q8_0` | 12.8 MiB (L3) | 15.26 | 21.74 | 1197 | 1705 |
-| `q4_k` | 6.8 MiB (L3) | 6.37 | 7.59 | 944 | 1125 |
-| `q8_0` | 102 MiB (DRAM) | 9.69 | 20.94 | 95 | 205 |
-| `q4_k` | 54 MiB (DRAM) | 4.71 | 7.79 | 87 | 144 |
-| `ptq1_0` (panel kernel, §7.1) | -- | 19.2 | -- | -- | -- |
+| format | kernel | working set | M=1 GB/s | M=8 GB/s | M=1 tok/s | M=8 tok/s |
+|---|---|---:|---:|---:|---:|---:|
+| `q8_0` | row | 12.8 MiB (L3) | 14.5-20.4 | 27.2 | 1136-1598 | 2137 |
+| `q4_k` | row | 6.8 MiB (L3) | 6.3 | 7.8 | 930 | 1148 |
+| `q4_k` | 16-row panel | 6.8 MiB (L3) | 6.2 | -- | 923 | -- |
+| `q8_0` | row | 102 MiB (DRAM) | 9.2 (8.4/10.0) | 20.6 | 90 | 202 |
+| `q4_k` | row | 54 MiB (DRAM) | 3.7 | 7.7 | 68 | 143 |
+| `q4_k` | 16-row panel | 54 MiB (DRAM) | **6.45** | -- | **119** | -- |
+| `ptq1_0` (panel kernel, §7.1) | -- | -- | 19.2 | -- | -- | -- |
 
 Real file, streamed through the same path: **SmolLM 135M `q8_0`**, 66.9 MiB, 12.1 ms at M=1
 (**5.5 GB/s**, 82 tok/s equivalent), 243 tok/s equivalent at M=8. That file's 43 tensors are
-individually small enough to sit in this box's 54 MiB L3, so per-tensor reuse hides the DRAM rate
-above; the whole-file number is the honest end-to-end one.
+individually small enough to sit in L3, so per-tensor reuse hides the DRAM rate above; the whole-file
+number is the honest end-to-end one.
 
-Reading the table: `q8_0` reaches 9.7 GB/s from DRAM and 20.9 GB/s at M=8, i.e. within reach of the
-ternary panel kernel's 19.2 GB/s while carrying 4.9x the bits. `q4_k` at 4.7 GB/s is
-**instruction-bound, not bandwidth-bound** -- it does the same per-32 dot as `q8_0` but four times
-as many blocks per byte, plus the six-bit scale unpack, so ~2x slower per byte and ~6x slower per
-weight. This is precisely why `x1-q4k.inc` repacks plain `q4_K` into 16-row panels before it runs:
-the block format is free to keep, the per-row control work is not. Panelising `q4_k` the same way
-is the next step, and the number to beat is the ternary panel kernel's 19.2 GB/s.
+Reading the table, and what it cost to learn:
+
+- `q8_0` reaches ~9 GB/s from DRAM and 20.6 GB/s at M=8 -- within reach of the ternary panel kernel's
+  19.2 GB/s while carrying 4.9x the bits. At 8.5 bpw there is little for a kernel to win; it is a
+  bandwidth problem and the kernel already half-solves it in the M=8 column.
+- `q4_k` **row** kernel at 3.7 GB/s is instruction-bound, not bandwidth-bound: same per-32 dot as
+  `q8_0`, four times the blocks per byte, plus a six-bit scale unpack per sub-block.
+- `q4_k` **panel** kernel (§11.1) is **1.75x faster from DRAM (3.7 -> 6.45 GB/s) and exactly a draw
+  when the weights are in L3 (6.3 vs 6.2)**. That split is the result, not an inconvenience: the
+  panel repack buys *memory-level parallelism* -- sixteen independent rows in flight -- so it pays
+  only when the stream has DRAM latency to hide. When the data is already in L3 there is no latency
+  to hide and the extra address arithmetic is pure loss. The engine's `x1-q4k.inc` repack is worth
+  copying for large models; for the 135M-class files in the set it would do nothing.
+- Small-working-set numbers on this 2-vCPU box swing +-40 % between runs (the `q8_0` L3 cell above is
+  the honest range across runs). Every conclusion here is drawn from the DRAM rows, which reproduced
+  to within 5 % across repeated runs (q4_k 3.69/3.72, panel 6.43/6.50, q8_0 M=8 20.5/20.6).
+
+### 11.1 The panel kernel
+
+`pack_q4k_panels` repacks the stored blocks into the engine's layout -- sixteen rows per panel,
+super-block of 256, 148 B per row per super-block (144 B of block plus 4 B of pad so every row
+starts on a 4-byte boundary) -- and `q4k_panel16` runs one panel against one activation vector.
+Two changes against the row kernel: the nibble split is a pair of SIMD shifts instead of a 32-step
+scalar loop, and the eight activation sub-blocks, their scales and their byte sums are read once per
+panel and shared by all sixteen rows. The float flush stays per sub-block because device activations
+carry a scale per 32 (`BlockQ8_0`), unlike the engine's `block_q8_K` which carries one scale per 256;
+with a 256-wide activation scale the flush would collapse to one per super-block, which is the shape
+`x1-q4k.inc` actually runs. That is the remaining structural difference, and it needs the activation
+quantiser to move from 32-wide to 256-wide blocks -- a change to `quantize_acts`, not to the weight
+side.
+
+Panel kernel agreement with the row kernel: worst relative difference 2.5e-5 (L3 shape) / 5.2e-5
+(DRAM shape), which is float reassociation from a different summation order over 256 terms, not a
+decode difference.
 
 What this buys immediately: the loader no longer refuses a file for its block format. `q8_0`,
 `q4_k` and `iq4_xs` rows go through the same `gemv_any` dispatch as `ptq1_0`, with their own block
-scales as operands. What it does not yet buy: a panelised `q4_k` kernel, or a measured end-to-end
-token rate on a K-quant model -- the Drive files are still unreachable from this sandbox
-(`drive.google.com` and `*.googleapis.com` both time out), so the only complete non-ternary file
-here is the 135M `q8_0` one, and that one is missing `blk.0.attn_norm.weight`.
+scales as operands, and `q4_k` has both the row kernel and a 16-row panel kernel. What it does not
+yet buy: a measured end-to-end token rate on a K-quant model -- the Drive files are still unreachable
+from this sandbox (`drive.google.com` and `*.googleapis.com` both time out), so the only non-ternary
+file here is the 135M `q8_0` one, and that one is missing `blk.0.attn_norm.weight`. The remaining
+work to run a K-quant model end to end is on the loader, not the kernel: the decoder still sizes and
+walks tensors as ternary panels only, so the format view has to be stored per tensor and the
+projection path dispatched through `gemv_any` / `q4k_panel16`.
 
 ## 12. Next steps, in order of expected payoff
 

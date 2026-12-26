@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
             const double mib = static_cast<double>(rb * rows) / 1048576.0;
             std::vector<float> y(8 * rows);
             double best1 = 1e30, best8 = 1e30;
-            for (int rep = 0; rep < 5; ++rep) {
+            for (int rep = 0; rep < 9; ++rep) {
                 Clock::time_point c0 = Clock::now();
                 pool.parallel_for(rows, [&](std::size_t b, std::size_t e, WorkerContext&) {
                     for (std::size_t r = b; r < e; ++r)
@@ -253,6 +253,37 @@ int main(int argc, char** argv) {
             std::printf("%-8s %9.1f %10.2f %10.2f %12.2f %12.2f\n", format_info(f).name, mib,
                         mib / (best1 * 1e-3) / 1e3, (8.0 * mib) / (best8 * 1e-3) / 1e3, 1e3 / best1,
                         8e3 / best8);
+        }
+        // panel kernel: same bytes, repacked 16 rows at a time
+        {
+            std::vector<std::uint8_t> flat;
+            std::vector<float> src2(src.begin(), src.end());
+            encode_q4_k(src2.data(), src2.size(), flat);
+            std::vector<std::uint8_t> pan;
+            pack_q4k_panels(flat.data(), rows, cols, pan);
+            const std::size_t rb = format_row_bytes(WeightFormat::Q4_K, cols);
+            const std::size_t nsb = cols / 256, npan = rows / q4k_panel_rows;
+            std::vector<float> yp(rows), yr(rows);
+            gemv_q4k_panels(pan.data(), rows, cols, acts[0].data(), sums[0].data(), yp.data());
+            float worst = 0.0f;
+            for (std::size_t r = 0; r < rows; ++r) {
+                yr[r] = dot_row(WeightFormat::Q4_K, flat.data() + r * rb, acts[0].data(),
+                                sums[0].data(), cols);
+                worst = std::max(worst, std::abs(yp[r] - yr[r]) / std::max(1.0f, std::abs(yr[r])));
+            }
+            const double mib = static_cast<double>(rb * rows) / 1048576.0;
+            double best = 1e30;
+            for (int rep = 0; rep < 9; ++rep) {
+                Clock::time_point c0 = Clock::now();
+                pool.parallel_for(npan, [&](std::size_t b, std::size_t e, WorkerContext&) {
+                    for (std::size_t p = b; p < e; ++p)
+                        q4k_panel16(pan.data(), npan, nsb, p, acts[0].data(), sums[0].data(),
+                                    yp.data());
+                });
+                best = std::min(best, ms_since(c0));
+            }
+            std::printf("%-8s %9.1f %10.2f %10s %12.2f %12s   panel kernel, worst rel %.1e\n",
+                        "q4_k+", mib, mib / (best * 1e-3) / 1e3, "--", 1e3 / best, "--", worst);
         }
         std::printf("(ptq1_0 for comparison: 19.2 GB/s at M=1 from the panel kernel, TERNARY_REPORT 7.1)\n\n");
     }

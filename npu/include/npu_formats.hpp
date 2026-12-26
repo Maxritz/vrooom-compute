@@ -207,4 +207,107 @@ inline void gemv_any(WeightFormat f, const std::uint8_t* w, std::size_t rows, st
     }
 }
 
+
+// --- q4_K, panelised ------------------------------------------------------------------------
+// The row kernel above unpacks nibbles with a scalar loop and re-reads the same activation
+// sub-block once per row. Both are avoidable: the nibbles are two shifts, and sixteen rows can
+// share one activation broadcast. That is the layout x1-q4k.inc uses on the engine side (16-row
+// panels, super-block of 256), reproduced here on the AVX2 lane.
+//
+// Panel layout: (superblock, row-panel) -> 16 rows of 148 B each (144 B block + 4 B pad).
+
+inline constexpr std::size_t q4k_panel_rows = 16;
+inline constexpr std::size_t q4k_panel_stride = 148;
+
+// 32 unsigned nibbles taken from one 32-byte half (low or high nibbles) against 32 int8 acts.
+inline std::int32_t dot_nib_i8_32(const std::uint8_t* half, bool high, const std::int8_t* b) noexcept {
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(half));
+    __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(half + 16));
+    if (high) {
+        lo = _mm_and_si128(_mm_srli_epi16(lo, 4), mask);
+        hi = _mm_and_si128(_mm_srli_epi16(hi, 4), mask);
+    } else {
+        lo = _mm_and_si128(lo, mask);
+        hi = _mm_and_si128(hi, mask);
+    }
+    const __m128i bl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+    const __m128i bh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 16));
+    const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(_mm256_cvtepu8_epi16(lo), _mm256_cvtepi8_epi16(bl)),
+                                       _mm256_madd_epi16(_mm256_cvtepu8_epi16(hi), _mm256_cvtepi8_epi16(bh)));
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    return _mm_cvtsi128_si32(s);
+}
+
+// Repack row-major q4_K blocks into 16-row panels. rows must be a multiple of 16.
+inline void pack_q4k_panels(const std::uint8_t* rows_bytes, std::size_t rows, std::size_t cols,
+                            std::vector<std::uint8_t>& panels) {
+    const std::size_t nsb = cols / 256;
+    const std::size_t npan = rows / q4k_panel_rows;
+    const std::size_t rb = nsb * 144;
+    panels.assign(nsb * npan * q4k_panel_rows * q4k_panel_stride, 0);
+    for (std::size_t j = 0; j < nsb; ++j) {
+        for (std::size_t p = 0; p < npan; ++p) {
+            std::uint8_t* dst = panels.data() + (j * npan + p) * q4k_panel_rows * q4k_panel_stride;
+            for (std::size_t r = 0; r < q4k_panel_rows; ++r)
+                std::memcpy(dst + r * q4k_panel_stride,
+                            rows_bytes + (p * q4k_panel_rows + r) * rb + j * 144, 144);
+        }
+    }
+}
+
+// One 16-row panel against one activation vector: y[p*16 .. p*16+16).
+inline void q4k_panel16(const std::uint8_t* panels, std::size_t npan, std::size_t nsb,
+                        std::size_t p, const BlockQ8_0* acts, const std::int32_t* asums,
+                        float* y) noexcept {
+    {
+        float acc[q4k_panel_rows] = {0.0f};
+        for (std::size_t j = 0; j < nsb; ++j) {
+            const std::uint8_t* base = panels + (j * npan + p) * q4k_panel_rows * q4k_panel_stride;
+            // shared across the panel: eight activation sub-blocks, their scales and byte sums
+            float asc[8];
+            float bsum[8];
+            const std::int8_t* aq[8];
+            for (int s = 0; s < 8; ++s) {
+                const BlockQ8_0& ab = acts[j * 8 + s];
+                asc[s] = ab.scale;
+                bsum[s] = static_cast<float>(asums[j * 8 + s]);
+                aq[s] = ab.qs;
+            }
+            for (std::size_t r = 0; r < q4k_panel_rows; ++r) {
+                const std::uint8_t* row = base + r * q4k_panel_stride;
+                std::uint16_t dh, dmh;
+                std::memcpy(&dh, row, 2);
+                std::memcpy(&dmh, row + 2, 2);
+                const float d = f16_to_f32(dh);
+                const float dmin = f16_to_f32(dmh);
+                const std::uint8_t* scales = row + 4;
+                const std::uint8_t* qs = row + 16;
+                float sum = 0.0f;
+                for (int s = 0; s < 8; ++s) {
+                    std::uint8_t sc, m;
+                    q4k_scale_min(s, scales, &sc, &m);
+                    const std::uint8_t* half = qs + (s / 2) * 32;
+                    const std::int32_t isum = dot_nib_i8_32(half, (s & 1) != 0, aq[s]);
+                    const float block = d * static_cast<float>(sc) * static_cast<float>(isum) -
+                                        dmin * static_cast<float>(m) * bsum[s];
+                    sum += asc[s] * block;
+                }
+                acc[r] += sum;
+            }
+        }
+        std::memcpy(y + p * q4k_panel_rows, acc, sizeof(float) * q4k_panel_rows);
+    }
+}
+
+inline void gemv_q4k_panels(const std::uint8_t* panels, std::size_t rows, std::size_t cols,
+                            const BlockQ8_0* acts, const std::int32_t* asums, float* y) noexcept {
+    const std::size_t nsb = cols / 256;
+    const std::size_t npan = rows / q4k_panel_rows;
+    for (std::size_t p = 0; p < npan; ++p)
+        q4k_panel16(panels, npan, nsb, p, acts, asums, y);
+}
+
 } // namespace npu
