@@ -1,0 +1,4 @@
+# model weights and build output never belong in the repo
+*.gguf
+*.gguf.*
+build/
