@@ -56,9 +56,14 @@ public:
     // For V it costs one vector add per head, because sum(p) = 1 gives out = sum(p.V') + m.
     // The Bonsai KV-CACHE.md recommends this for 4-bit K; measured on this file it is neutral to
     // slightly worse (see TERNARY_REPORT §9.6), so it defaults off and stays available to A/B.
+    // `heads` is the number of KV heads; `q_heads` is the number of query heads that read them
+    // (0 = same). They differ under GQA: this model has 2 KV heads serving 8 query heads, so four
+    // query heads share one cached K/V row and the cache is a quarter of what 8 heads would cost.
     bool init(std::uint32_t heads, std::uint32_t head_dim, KvDtype kdtype, KvDtype vdtype,
-              std::size_t max_tokens, bool mean_center = false) {
+              std::size_t max_tokens, bool mean_center = false, std::uint32_t q_heads = 0) {
         heads_ = heads;
+        q_heads_ = q_heads ? q_heads : heads;
+        if (q_heads_ < heads_) return false;              // a q head needs a KV head to read
         head_dim_ = head_dim;
         kd_ = kdtype;
         vd_ = vdtype;
@@ -85,6 +90,12 @@ public:
     }
 
     std::uint32_t heads() const noexcept { return heads_; }
+    // bytes one query head reads per live token: its K row plus its V row
+    std::uint64_t bytes_per_q_head_token() const noexcept { return k_row_bytes_ + v_row_bytes_; }
+    std::uint32_t q_heads() const noexcept { return q_heads_; }
+    std::uint32_t kv_head_of(std::uint32_t qh) const noexcept {
+        return static_cast<std::uint32_t>(static_cast<std::uint64_t>(qh) * heads_ / q_heads_);
+    }
     std::uint32_t head_dim() const noexcept { return head_dim_; }
     std::size_t tokens() const noexcept { return n_tokens_; }
     KvDtype kdtype() const noexcept { return kd_; }
@@ -105,15 +116,37 @@ public:
         live_[t] = 1;
         const std::size_t row = static_cast<std::size_t>(heads_) * head_dim_;
         const bool calibrating = center_ || kd_ != KvDtype::F16 || vd_ != KvDtype::F16;
-        if (calibrating && t < kCalibTokens) {
+        if (calibrating && !flushed_) {
             kcalib_.insert(kcalib_.end(), k, k + row);
             vcalib_.insert(vcalib_.end(), v, v + row);
-            if (t + 1 == kCalibTokens) flush_calibration();
+            if (++staged_ == kCalibTokens) flush_calibration();
             return;
         }
         store_k(t, k);
         store_v(t, v);
     }
+
+    // A sequence shorter than the calibration window must still be readable: flush whatever has been
+    // staged. Without this, an int8 cache holding fewer than kCalibTokens tokens reads back as
+    // zeros -- which is exactly the kind of bug that looks like a bad kernel.
+    // drop every token but keep the allocation (a fresh sequence reuses the buffers)
+    void clear() {
+        n_tokens_ = 0;
+        std::fill(live_.begin(), live_.end(), static_cast<std::uint8_t>(1));
+        std::fill(importance_.begin(), importance_.end(), 0.0f);
+        last_weights_.clear();
+        kcalib_.clear();
+        vcalib_.clear();
+        flushed_ = false;
+        staged_ = 0;
+        bytes_read_ = 0;
+    }
+
+    void finalize() {
+        if (!flushed_ && staged_ > 0) flush_calibration();
+    }
+    bool finalized() const noexcept { return flushed_; }
+    std::size_t staged_tokens() const noexcept { return staged_; }
 
     void accumulate_importance(const std::vector<float>& weights) {
         const std::size_t n = std::min(weights.size(), n_tokens_);
@@ -133,51 +166,66 @@ public:
         for (std::size_t i = 0; i < keep; ++i) live_[idx[i]] = 1;
     }
 
-    // Decode attention: q is [heads][head_dim], out is [heads][head_dim]. Reads only live tokens.
+    // Decode attention: q is [q_heads][head_dim], out is [q_heads][head_dim]. Reads only live tokens.
     void attention(const float* q, float* out) {
+        finalize();
+        last_weights_.assign(n_tokens_, 0.0f);
+        bytes_read_ = attention_range(q, out, 0, q_heads_, last_weights_.data());
+    }
+
+    // Half-open [h0, h1) over query heads -- the unit a worker pool splits on. `weights`, when
+    // given, accumulates the attention mass each token received (per-worker buffers, then summed).
+    // Returns the compressed bytes read, so a caller can report traffic without shared state.
+    // `q_stride` is the distance between query heads in q (0 = head_dim). It has to be a parameter:
+    // a fused q|gate projection puts each head's gate right after its query, so the heads sit 2x
+    // head_dim apart and a packed-stride read would use gate values as queries.
+    std::uint64_t attention_range(const float* q, float* out, std::size_t h0, std::size_t h1,
+                                  float* weights, std::size_t q_stride = 0) const {
         const std::size_t hd = head_dim_;
         const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-        std::vector<float> scores(n_tokens_), krow(hd), vrow(hd);
-        bytes_read_ = 0;
-        last_weights_.assign(n_tokens_, 0.0f);
+        std::vector<float> scores(n_tokens_), live_idx;
+        std::uint64_t bytes = 0;
+        live_idx.reserve(n_tokens_);
+        for (std::size_t t = 0; t < n_tokens_; ++t)
+            if (live_[t]) live_idx.push_back(static_cast<float>(t));
 
-        for (std::size_t h = 0; h < heads_; ++h) {
-            const float* qh = q + h * hd;
+        for (std::size_t qh = h0; qh < h1; ++qh) {
+            const std::size_t h = kv_head_of(static_cast<std::uint32_t>(qh));
+            const float* qh_ptr = q + qh * (q_stride ? q_stride : hd);
             const float* ks = k_scale_.empty() ? nullptr : k_scale_.data() + h * hd;
-            std::vector<std::uint32_t> live_idx;
-            for (std::size_t t = 0; t < n_tokens_; ++t)
-                if (live_[t]) live_idx.push_back(static_cast<std::uint32_t>(t));
 
             for (std::size_t i = 0; i < live_idx.size(); ++i) {
-                const std::uint8_t* ksrc = k_.data() + (live_idx[i] * heads_ + h) * k_row_bytes_;
-                bytes_read_ += k_row_bytes_;
-                scores[i] = dot_k(ksrc, ks, hd, kd_, qh) * scale;
+                const std::size_t t = static_cast<std::size_t>(live_idx[i]);
+                const std::uint8_t* ksrc = k_.data() + (t * heads_ + h) * k_row_bytes_;
+                bytes += k_row_bytes_;
+                scores[i] = dot_k(ksrc, ks, hd, kd_, qh_ptr) * scale;
             }
             const std::size_t n = live_idx.size();
             if (n == 0) continue;
             float mx = scores[0];
             for (std::size_t i = 1; i < n; ++i) mx = std::max(mx, scores[i]);
             float sum = 0.0f;
-            for (std::size_t i = 0; i < n; ++i) { scores[i] = std::exp(scores[i] - mx); sum += scores[i]; }
+            for (std::size_t i = 0; i < n; ++i) {
+                scores[i] = std::exp(scores[i] - mx);
+                sum += scores[i];
+            }
             const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
             for (std::size_t i = 0; i < n; ++i) {
                 scores[i] *= inv;
-                last_weights_[live_idx[i]] += scores[i] / static_cast<float>(heads_);
+                if (weights) weights[static_cast<std::size_t>(live_idx[i])] += scores[i];
             }
-
-            float* oh = out + h * hd;
-            std::fill(oh, oh + hd, 0.0f);
+            float* oh = out + qh * hd;
+            const float* vmean = (center_ && vd_ != KvDtype::F16) ? v_mean_.data() + h * hd : nullptr;
+            for (std::size_t d = 0; d < hd; ++d) oh[d] = vmean ? vmean[d] : 0.0f;
             for (std::size_t i = 0; i < n; ++i) {
-                const std::uint8_t* vsrc = v_.data() + (live_idx[i] * heads_ + h) * v_row_bytes_;
-                const float* vs = v_scale_.empty() ? nullptr : v_scale_.data() + live_idx[i] * heads_ + h;
-                bytes_read_ += v_row_bytes_;
+                const std::size_t t = static_cast<std::size_t>(live_idx[i]);
+                const std::uint8_t* vsrc = v_.data() + (t * heads_ + h) * v_row_bytes_;
+                const float* vs = v_scale_.empty() ? nullptr : v_scale_.data() + t * heads_ + h;
+                bytes += v_row_bytes_;
                 acc_v(vsrc, vs, hd, vd_, scores[i], oh);
             }
-            // V was stored as (v - mean); sum(p) = 1 over the live tokens, so adding the mean back
-            // once per head reconstructs the exact result of unconcentred V.
-            if (center_ && vd_ != KvDtype::F16)
-                for (std::size_t d = 0; d < hd; ++d) oh[d] += v_mean_[h * hd + d];
         }
+        return bytes;
     }
 
     const std::vector<float>& last_weights() const noexcept { return last_weights_; }
@@ -238,7 +286,10 @@ private:
     // frozen here for the same reason the K scales are: a statistic that keeps moving silently
     // re-codes everything already written.
     void flush_calibration() {
-        const std::size_t n = kCalibTokens;
+        const std::size_t n = staged_;
+        if (n == 0) return;
+        flushed_ = true;
+        staged_ = 0;
         const std::size_t row = static_cast<std::size_t>(heads_) * head_dim_;
         const float kq = (kd_ == KvDtype::I8) ? 127.0f : 7.0f;
 
@@ -269,6 +320,8 @@ private:
         kcalib_.shrink_to_fit();
         vcalib_.clear();
         vcalib_.shrink_to_fit();
+        flushed_ = true;
+        staged_ = 0;
     }
 
     static std::uint32_t half_of(float f) noexcept {
@@ -485,7 +538,7 @@ private:
     }
 #endif
 
-    std::uint32_t heads_ = 0, head_dim_ = 0;
+    std::uint32_t heads_ = 0, q_heads_ = 0, head_dim_ = 0;
     std::size_t k_row_bytes_ = 0, v_row_bytes_ = 0;
     KvDtype kd_ = KvDtype::F16, vd_ = KvDtype::F16;
     std::size_t n_tokens_ = 0, max_tokens_ = 0;
@@ -497,9 +550,11 @@ private:
     std::vector<float> k_mean_, v_mean_;   // per (head, channel), frozen after calibration
     std::vector<float> scratch_;           // head_dim staging for centering
     bool center_ = false;
+    bool flushed_ = false;      // scales are frozen; append() takes the fast path
+    std::size_t staged_ = 0;    // tokens waiting in kcalib_/vcalib_
     std::vector<float> kcalib_, vcalib_;   // staged f32 K/V during calibration
     std::vector<float> last_weights_;
-    mutable std::uint64_t bytes_read_ = 0;
+    std::uint64_t bytes_read_ = 0;
     std::uint64_t bytes_resident_ = 0;
 };
 

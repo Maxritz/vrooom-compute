@@ -7,10 +7,10 @@
 // context does not happen on a 4 GiB box, and the reason the literature in this space is about the
 // cache rather than the matvec.
 //
-// Real K/V: the model fuses q|k|v into one 2048x6144 `attn_qkv.weight`, so rows [2048,4096) are the
-// K projection and [4096,6144) the V projection. Running those real projections over realistic
-// hidden states gives K/V with the anisotropy that matters (K outliers in fixed channels, V outliers
-// in fixed tokens) instead of made-up numbers.
+// Real K/V, from the real attention block. Blocks 3,7,11,15,19,23 are the attention layers and they
+// have separate `attn_k` (512x2048 = 2 heads x 256) and `attn_v` (512x2048) projections; the fused
+// 2048x6144 `attn_qkv` in block 0 belongs to a gated delta-net block whose SSM state does not grow
+// with context. Sizing a KV cache from that fused tensor overstates it by 4x.
 //
 // Two questions, deliberately kept apart:
 //   1. QUALITY -- how far does a compressed or evicted cache move the attention output, against an
@@ -42,7 +42,8 @@ using Clock = std::chrono::steady_clock;
 namespace {
 
 constexpr std::size_t CTX = 8192;      // quality context
-constexpr std::size_t HEADS = 8, HEAD_DIM = 256;
+constexpr std::size_t KV_HEADS = 2, Q_HEADS = 8, HEAD_DIM = 256;   // metadata, not a guess
+constexpr std::size_t Q_STRIDE = 2 * HEAD_DIM;                     // attn_q carries [q | gate] per head
 constexpr double ATTN_LAYERS = 6;      // 24 blocks, the rest are gated delta-net
 
 double ms_since(Clock::time_point t0) {
@@ -97,10 +98,11 @@ void exact_attention(const std::vector<float>& K, const std::vector<float>& V, s
                      const float* q, std::vector<float>& out) {
     const float scale = 1.0f / std::sqrt(static_cast<float>(HEAD_DIM));
     std::vector<float> s(n_tok);
-    for (std::size_t h = 0; h < HEADS; ++h) {
+    for (std::size_t h = 0; h < Q_HEADS; ++h) {
+        const std::size_t kh = h * KV_HEADS / Q_HEADS;         // GQA: four q heads per KV head
         const float* qh = q + h * HEAD_DIM;
         for (std::size_t t = 0; t < n_tok; ++t) {
-            const float* kk = &K[t * HEADS * HEAD_DIM + h * HEAD_DIM];
+            const float* kk = &K[t * KV_HEADS * HEAD_DIM + kh * HEAD_DIM];
             float acc = 0.0f;
             for (std::size_t d = 0; d < HEAD_DIM; ++d) acc += qh[d] * kk[d];
             s[t] = acc * scale;
@@ -115,7 +117,7 @@ void exact_attention(const std::vector<float>& K, const std::vector<float>& V, s
         std::fill(oh, oh + HEAD_DIM, 0.0f);
         for (std::size_t t = 0; t < n_tok; ++t) {
             const float p = s[t] / sum;
-            const float* vv = &V[t * HEADS * HEAD_DIM + h * HEAD_DIM];
+            const float* vv = &V[t * KV_HEADS * HEAD_DIM + kh * HEAD_DIM];
             for (std::size_t d = 0; d < HEAD_DIM; ++d) oh[d] += p * vv[d];
         }
     }
@@ -130,7 +132,7 @@ struct QualityRow {
 void quality_report(const char* label, const std::vector<float>& K, const std::vector<float>& V,
                     const float* q, int warmup) {
     std::printf("\n---- QUALITY: %s ----\n", label);
-    std::vector<float> ref(HEADS * HEAD_DIM), got(HEADS * HEAD_DIM);
+    std::vector<float> ref(Q_HEADS * HEAD_DIM), got(Q_HEADS * HEAD_DIM);
     exact_attention(K, V, CTX, q, ref);
     double ref_sq = 0.0;
     for (float f : ref) ref_sq += static_cast<double>(f) * f;
@@ -153,20 +155,21 @@ void quality_report(const char* label, const std::vector<float>& K, const std::v
     std::printf("%-36s %10s %11s %14s %8s\n", "cache", "rel err", "max |dy|", "B/token/layer",
                 "vs f32");
     std::printf("%-36s %10s %11s %14.0f %8s\n", "exact f32 (reference)", "-", "-",
-                2.0 * HEADS * HEAD_DIM * 4.0, "8.0x");
+                2.0 * KV_HEADS * HEAD_DIM * 4.0, "8.0x");
     for (const QualityRow& r : rows) {
         PagedKvCache c;
-        if (!c.init(static_cast<std::uint32_t>(HEADS), static_cast<std::uint32_t>(HEAD_DIM), r.k, r.v,
-                    CTX, r.center))
+        if (!c.init(static_cast<std::uint32_t>(KV_HEADS), static_cast<std::uint32_t>(HEAD_DIM), r.k,
+                    r.v, CTX, r.center, static_cast<std::uint32_t>(Q_HEADS)))
             return;
-        for (std::size_t t = 0; t < CTX; ++t) c.append(&K[t * HEADS * HEAD_DIM], &V[t * HEADS * HEAD_DIM]);
+        for (std::size_t t = 0; t < CTX; ++t)
+            c.append(&K[t * KV_HEADS * HEAD_DIM], &V[t * KV_HEADS * HEAD_DIM]);
         c.attention(q, got.data());
         double maxd = 0.0;
         const double err = rel_err(got, ref, &maxd);
-        const double bp = 2.0 * HEADS * HEAD_DIM * (0.5 * kv_bytes_per_value(r.k) +
-                                                    0.5 * kv_bytes_per_value(r.v));
+        const double bp = 2.0 * KV_HEADS * HEAD_DIM * (0.5 * kv_bytes_per_value(r.k) +
+                                                       0.5 * kv_bytes_per_value(r.v));
         std::printf("%-36s %9.3f%% %11.4f %14.0f %7.2fx\n", r.name, 100.0 * err, maxd, bp,
-                    (2.0 * HEADS * HEAD_DIM * 2.0) / bp);
+                    (2.0 * KV_HEADS * HEAD_DIM * 2.0) / bp);
     }
 
     // Eviction, done the way H2O does it: run the warmup queries through the *full* cache and
@@ -177,11 +180,12 @@ void quality_report(const char* label, const std::vector<float>& K, const std::v
     KvRng erng;
     for (double keep : {1.0, 0.75, 0.5, 0.25}) {
         PagedKvCache c;
-        if (!c.init(static_cast<std::uint32_t>(HEADS), static_cast<std::uint32_t>(HEAD_DIM),
-                    KvDtype::I8, KvDtype::I8, CTX))
+        if (!c.init(static_cast<std::uint32_t>(KV_HEADS), static_cast<std::uint32_t>(HEAD_DIM),
+                    KvDtype::I8, KvDtype::I8, CTX, false, static_cast<std::uint32_t>(Q_HEADS)))
             return;
-        for (std::size_t t = 0; t < CTX; ++t) c.append(&K[t * HEADS * HEAD_DIM], &V[t * HEADS * HEAD_DIM]);
-        std::vector<float> acc(CTX, 0.0f), scratch(HEADS * HEAD_DIM), wq(HEADS * HEAD_DIM);
+        for (std::size_t t = 0; t < CTX; ++t)
+            c.append(&K[t * KV_HEADS * HEAD_DIM], &V[t * KV_HEADS * HEAD_DIM]);
+        std::vector<float> acc(CTX, 0.0f), scratch(Q_HEADS * HEAD_DIM), wq(Q_HEADS * HEAD_DIM);
         for (int wi = 0; wi < warmup; ++wi) {
             for (std::size_t i = 0; i < wq.size(); ++i) wq[i] = q[i] * (0.6f + 0.8f * erng.unit());
             c.attention(wq.data(), scratch.data());
@@ -193,7 +197,7 @@ void quality_report(const char* label, const std::vector<float>& K, const std::v
         c.attention(q, got.data());
         double maxd = 0.0;
         const double err = rel_err(got, ref, &maxd);
-        const double mib = static_cast<double>(c.live_count()) * 2.0 * HEADS * HEAD_DIM / 1048576.0;
+        const double mib = static_cast<double>(c.live_count()) * 2.0 * KV_HEADS * HEAD_DIM / 1048576.0;
         const double bits = 16.0 * keep;
         std::printf("%-24s %4.0f%% %9.3f%% %11.4f %7zu %9.2f %8.1f\n", "importance (int8)", 100.0 * keep,
                     100.0 * err, maxd, c.live_count(), mib, bits);
@@ -212,25 +216,29 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "cannot open %s\n", path);
         return 1;
     }
-    const DeviceTensor* qkv = dev.tensor("blk.0.attn_qkv.weight");
-    if (!qkv) {
-        std::fprintf(stderr, "no attn_qkv.weight\n");
+    const DeviceTensor* wq = dev.tensor("blk.3.attn_q.weight");
+    const DeviceTensor* wk = dev.tensor("blk.3.attn_k.weight");
+    const DeviceTensor* wv = dev.tensor("blk.3.attn_v.weight");
+    if (!wq || !wk || !wv) {
+        std::fprintf(stderr, "no attention projections in block 3\n");
         return 1;
     }
-    const std::size_t cols = qkv->cols;
+    const std::size_t cols = wq->cols;
     const std::size_t nb = cols / QK_PTQ1_0;
-    if (qkv->rows != HEADS * HEAD_DIM * 3) {
-        std::fprintf(stderr, "unexpected fused qkv shape: %zu x %zu\n", qkv->rows, qkv->cols);
+    if (wk->rows != KV_HEADS * HEAD_DIM || wv->rows != KV_HEADS * HEAD_DIM) {
+        std::fprintf(stderr, "unexpected k/v shape: %zu x %zu\n", wk->rows, wk->cols);
         return 1;
     }
-    const Projector pq{qkv->codes, qkv->scales, 0, HEADS * HEAD_DIM, cols, nb};
-    const Projector pk{qkv->codes, qkv->scales, HEADS * HEAD_DIM, HEADS * HEAD_DIM, cols, nb};
-    const Projector pv{qkv->codes, qkv->scales, 2 * HEADS * HEAD_DIM, HEADS * HEAD_DIM, cols, nb};
+    const Projector pq{wq->codes, wq->scales, 0, wq->rows, cols, nb};          // 8 heads of [q|gate]
+    const Projector pk{wk->codes, wk->scales, 0, KV_HEADS * HEAD_DIM, cols, nb};
+    const Projector pv{wv->codes, wv->scales, 0, KV_HEADS * HEAD_DIM, cols, nb};
 
     std::printf("== KV cache: what a long context actually costs here ==\n");
-    std::printf("attention geometry: %zu heads x %zu, hidden %zu, %.0f attention layers of 24\n", HEADS,
-                HEAD_DIM, cols, ATTN_LAYERS);
-    const double per_tok = 2.0 * HEADS * HEAD_DIM * 2.0 * ATTN_LAYERS;
+    std::printf("attention geometry: %zu query heads, %zu KV heads (GQA %zu:1), head_dim %zu\n",
+                Q_HEADS, KV_HEADS, Q_HEADS / KV_HEADS, HEAD_DIM);
+    std::printf("hidden %zu, %.0f attention layers of 24, cache = %zu values/token/layer\n", cols,
+                ATTN_LAYERS, 2 * KV_HEADS * HEAD_DIM);
+    const double per_tok = 2.0 * KV_HEADS * HEAD_DIM * 2.0 * ATTN_LAYERS;
     for (std::size_t ctx : {std::size_t(4096), std::size_t(32768), std::size_t(262144)})
         std::printf("  fp16: %7zu tokens -> %8.1f MiB of cache   (weights are 476 MiB)\n", ctx,
                     per_tok * static_cast<double>(ctx) / 1048576.0);
@@ -240,13 +248,15 @@ int main(int argc, char** argv) {
 
     // one query, from the real Q projection
     KvRng rng;
-    std::vector<float> h(cols), q(HEADS * HEAD_DIM);
+    std::vector<float> h(cols), q_raw(wq->rows), q(Q_HEADS * HEAD_DIM);
     for (std::size_t i = 0; i < cols; ++i) h[i] = rng.gauss();
-    pq.apply(h.data(), q.data());
+    pq.apply(h.data(), q_raw.data());
+    for (std::size_t hh = 0; hh < Q_HEADS; ++hh)              // q rows, skipping each head's gate
+        std::memcpy(q.data() + hh * HEAD_DIM, q_raw.data() + hh * Q_STRIDE, sizeof(float) * HEAD_DIM);
 
     // ---- regime A: i.i.d. hidden states (attention is diffuse: nothing stands out)
-    std::vector<float> K(CTX * HEADS * HEAD_DIM), V(CTX * HEADS * HEAD_DIM);
-    std::vector<float> krow(HEADS * HEAD_DIM), vrow(HEADS * HEAD_DIM);
+    std::vector<float> K(CTX * KV_HEADS * HEAD_DIM), V(CTX * KV_HEADS * HEAD_DIM);
+    std::vector<float> krow(KV_HEADS * HEAD_DIM), vrow(KV_HEADS * HEAD_DIM);
     for (std::size_t t = 0; t < CTX; ++t) {
         for (std::size_t i = 0; i < cols; ++i) {
             float v = rng.gauss();
@@ -255,8 +265,8 @@ int main(int argc, char** argv) {
         }
         pk.apply(h.data(), krow.data());
         pv.apply(h.data(), vrow.data());
-        std::memcpy(&K[t * HEADS * HEAD_DIM], krow.data(), sizeof(float) * HEADS * HEAD_DIM);
-        std::memcpy(&V[t * HEADS * HEAD_DIM], vrow.data(), sizeof(float) * HEADS * HEAD_DIM);
+        std::memcpy(&K[t * KV_HEADS * HEAD_DIM], krow.data(), sizeof(float) * KV_HEADS * HEAD_DIM);
+        std::memcpy(&V[t * KV_HEADS * HEAD_DIM], vrow.data(), sizeof(float) * KV_HEADS * HEAD_DIM);
     }
     quality_report("i.i.d. hidden states (diffuse attention)", K, V, q.data(), warmup);
 
@@ -274,8 +284,8 @@ int main(int argc, char** argv) {
             prev = hb;
             pk.apply(hb.data(), krow.data());
             pv.apply(hb.data(), vrow.data());
-            std::memcpy(&K[t * HEADS * HEAD_DIM], krow.data(), sizeof(float) * HEADS * HEAD_DIM);
-            std::memcpy(&V[t * HEADS * HEAD_DIM], vrow.data(), sizeof(float) * HEADS * HEAD_DIM);
+            std::memcpy(&K[t * KV_HEADS * HEAD_DIM], krow.data(), sizeof(float) * KV_HEADS * HEAD_DIM);
+            std::memcpy(&V[t * KV_HEADS * HEAD_DIM], vrow.data(), sizeof(float) * KV_HEADS * HEAD_DIM);
         }
     }
     quality_report("correlated states + recurring salient token (peaked attention, like text)", K, V,
@@ -290,12 +300,12 @@ int main(int argc, char** argv) {
         base_ms = 0.0;
         for (KvDtype d : {KvDtype::F16, KvDtype::I8, KvDtype::I4}) {
             PagedKvCache c;
-            if (!c.init(static_cast<std::uint32_t>(HEADS), static_cast<std::uint32_t>(HEAD_DIM), d, d,
-                        ctx))
+            if (!c.init(static_cast<std::uint32_t>(KV_HEADS), static_cast<std::uint32_t>(HEAD_DIM), d,
+                        d, ctx, false, static_cast<std::uint32_t>(Q_HEADS)))
                 return 1;
             for (std::size_t t = 0; t < ctx; ++t)
-                c.append(&K[(t % CTX) * HEADS * HEAD_DIM], &V[(t % CTX) * HEADS * HEAD_DIM]);
-            std::vector<float> out(HEADS * HEAD_DIM);
+                c.append(&K[(t % CTX) * KV_HEADS * HEAD_DIM], &V[(t % CTX) * KV_HEADS * HEAD_DIM]);
+            std::vector<float> out(Q_HEADS * HEAD_DIM);
             const Clock::time_point t0 = Clock::now();
             c.attention(q.data(), out.data());
             const double ms = ms_since(t0);
@@ -306,8 +316,10 @@ int main(int argc, char** argv) {
                         static_cast<double>(c.bytes_read()) / (ms * 1e6), base_ms / ms);
         }
     }
-    std::printf("\nbytes read is what attention() touched for that one query across all %zu heads.\n"
-                "A 262144-token context at fp16 would read 12 GiB per decode step; int8 reads 6 GiB.\n",
-                HEADS);
+    std::printf("\nbytes read is what attention() touched for that one query across all %zu query\n"
+                "heads, each reading its own KV head's row. Per token per attention layer the cache\n"
+                "is %zu values, so 262144 tokens over 6 layers is %.1f GiB at fp16.\n",
+                Q_HEADS, std::size_t(2) * KV_HEADS * HEAD_DIM,
+                2.0 * KV_HEADS * HEAD_DIM * 2.0 * ATTN_LAYERS * 262144.0 / 1073741824.0);
     return 0;
 }

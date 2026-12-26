@@ -472,15 +472,24 @@ here. This is:
 
 | context | fp16 KV, 6 attention layers | as a multiple of the 476 MiB of weights |
 |---|---:|---:|
-| 4096 | 192 MiB | 0.4x |
-| 32768 | 1536 MiB | 3.2x |
-| 262144 (the model's own `n_ctx`) | 12288 MiB | 25.8x |
+| 4096 | 48 MiB | 0.1x |
+| 32768 | 384 MiB | 0.8x |
+| 262144 (the model's own `n_ctx`) | 3072 MiB | 6.5x |
 
-The geometry is 8 heads of 256 over 6 attention layers among the 24 blocks (the rest are gated
-delta-net), so a token is 2 x 8 x 256 x 2 B x 6 = 48 KiB. On a 3939 MiB box with 2.9 GiB available
-the weights plus *32k* of fp16 cache is already 2 GiB; the advertised 262144-token context would need
-12 GiB of cache it cannot allocate. No amount of kernel work touches this: the cache has to get
-smaller, or the context does.
+**Correction.** An earlier revision of this section put those numbers 4x higher (192 / 1536 / 12288
+MiB), because it sized the cache from `blk.0.attn_qkv` -- a 2048x6144 fused q|k|v that looks like an
+attention projection and is not one. Block 0 is a gated delta-net block: its fused tensor feeds an
+SSM and it has `ssm_out` instead of `attn_output`, and its state is O(1) in context length. The six
+attention blocks (3, 7, 11, 15, 19, 23) carry separate projections, and the GGUF metadata says what
+they are: `head_count 8`, `head_count_kv 2`, `key_length 256`, `value_length 256` -- GQA at 4:1, so a
+token is 2 (K and V) x 2 KV heads x 256 x 2 B = 2 KiB per attention layer, 12 KiB over six layers.
+The numbers in this section have been re-measured against those tensors.
+
+Even corrected, the conclusion holds with room to spare: 32K of fp16 cache is 384 MiB, affordable
+next to 476 MiB of weights on this box, but the model's advertised 262144-token context is 3 GiB of
+cache for a 476 MiB model -- on a 3939 MiB machine with 2.9 GiB available that is the whole budget
+before a single token is generated. The cache still has to get smaller; it just starts from 12 KiB a
+token rather than 48.
 
 `npu/include/npu_kvcache.hpp` is a paged cache that does that, and `npu/src/npu_kv_bench.cpp`
 measures it against this model's real projections (rows 2048..4096 of the fused 2048x6144
@@ -512,22 +521,25 @@ per (token, head). The asymmetry is the point: K's outliers live in fixed channe
 tokens, and a growing per-channel scale silently re-scales everything already written -- the first
 version of this benchmark did exactly that and reported 99.7 % error.
 
-| cache | rel err | max abs dy | B/token/layer | vs f32 |
+| cache | rel err (peaked) | rel err (diffuse) | B/token/layer | vs f32 |
 |---|---:|---:|---:|---:|
-| exact f32 | -- | -- | 16384 | 8.00x |
-| fp16 / fp16 | 0.045 % | 0.0012 | 8192 | 1.00x |
-| int8 K / int8 V | 0.693 % | 0.0345 | 4096 | 2.00x |
-| **int4 K / int8 V** | **0.843 %** | 0.0367 | 3072 | **2.67x** |
-| int8 K / int4 V | 2.367 % | 0.0361 | 3072 | 2.67x |
-| int4 K / int4 V | 2.478 % | 0.0383 | 2048 | 4.00x |
+| exact f32 | -- | -- | 4096 | 8.00x |
+| fp16 / fp16 | 0.040 % | 0.059 % | 2048 | 1.00x |
+| int8 K / int8 V | 0.222 % | 1.479 % | 1024 | 2.00x |
+| **int4 K / int8 V** | **0.278 %** | 3.666 % | 768 | **2.67x** |
+| int8 K / int4 V | 1.326 % | 10.113 % | 768 | 2.67x |
+| int4 K / int4 V | 1.960 % | 10.999 % | 512 | 4.00x |
 
-Measured on the peaked-attention regime (see §9.3); the diffuse regime gives 1.166 % / 1.616 % /
-3.545 % / 3.722 % for the same four rows.
+Two regimes, because the answer differs by an order of magnitude and only one of them is what text
+does: i.i.d. hidden states make attention diffuse (every token carries some mass, so any
+approximation shows up), while correlated states with a recurring salient token make it peaked, which
+is the regime real prompts are in. Read the diffuse column as a worst case, not as the expected
+error.
 
-The actionable result is the middle row: **V is the side that wants 8 bits, K does not.** int4
-per-channel K costs 0.15 points over int8, while int4 per-token V costs 1.6 points. K/int4 + V/int8
-therefore buys 2.67x at under 1 % -- and 32768 tokens lands at 576 MiB instead of 1536 MiB, which is
-the difference between "does not fit next to the weights" and "fits with room".
+At the real geometry the conclusion is clean: **int4 K plus int8 V is 2.67x at 0.278 %** in the
+regime that matters, and V is the side that wants the bits -- 4-bit V costs 1.3 %, 4-bit K costs
+0.06 %. That puts 32768 tokens at 144 MiB instead of 384 MiB, and the whole 262144-token context at
+1.1 GiB instead of 3 GiB.
 
 ### 9.3 Measured: eviction, and why it is not free
 
@@ -538,18 +550,19 @@ faithfully as a single-layer harness can.
 
 | keep | rel err, peaked attention | rel err, diffuse attention | bits/token |
 |---|---:|---:|---:|
-| 100 % | 0.693 % | 1.166 % | 16.0 |
-| 75 % | 11.587 % | 78.970 % | 12.0 |
-| 50 % | 36.189 % | 166.043 % | 8.0 |
-| 25 % | 57.871 % | 265.796 % | 4.0 |
+| 100 % | 0.222 % | 1.479 % | 16.0 |
+| 75 % | 9.366 % | 68.656 % | 12.0 |
+| 50 % | 15.940 % | 131.662 % | 8.0 |
+| 25 % | 47.860 % | 232.507 % | 4.0 |
 
-Read the two columns with their reference magnitudes: the peaked regime's output rms is 0.3729, the
-diffuse one's is 0.0493, so a relative error is roughly 8x harsher in the second column because the
+Read the two columns with their reference magnitudes: the peaked regime's output rms is 0.3582, the
+diffuse one's is 0.0118, so a relative error is roughly 30x harsher in the second column because the
 attention average nearly cancels there.
 
 The conclusion holds in both: **at these ratios, dropping tokens is not a rounding error, it is the
 error.** Removing the 25 % of tokens that carried the least attention mass already moves the output by
-11.6 % in the favourable regime. Eviction papers reach their ratios on top of (a) a retained window of
+9.4 % in the favourable regime -- 34x the error of keeping every token at 4 bits, at the same
+memory saving in bits per token (12 vs 8). Eviction papers reach their ratios on top of (a) a retained window of
 recent tokens, (b) attention sinks pinned permanently, and (c) per-head budgets -- none of which this
 harness implements. What it does establish is that quantisation is the safe axis and eviction is not,
 which is the opposite of the emphasis in most of the list above.
@@ -558,20 +571,21 @@ which is the opposite of the emphasis in most of the list above.
 
 | context | dtype | MiB read | ms/step | GB/s | vs fp16 |
 |---|---:|---:|---:|---:|---:|
-| 4096 | fp16 | 32.0 | 4.95 | 6.77 | 1.00x |
-| 4096 | int8 | 16.0 | 4.90 | 3.43 | 1.01x |
-| 4096 | int4 | 8.0 | 5.81 | 1.44 | 0.85x |
-| 16384 | fp16 | 128.0 | 32.13 | 4.18 | 1.00x |
-| 16384 | int8 | 64.0 | 22.42 | 2.99 | 1.43x |
-| 16384 | int4 | 32.0 | 29.27 | 1.15 | 1.10x |
-| 65536 | fp16 | 512.0 | 172.33 | 3.12 | 1.00x |
-| 65536 | int8 | 256.0 | 137.18 | 1.96 | 1.26x |
-| 65536 | int4 | 128.0 | 155.41 | 0.86 | 1.11x |
+| 4096 | fp16 | 32.0 | 3.68 | 9.11 | 1.00x |
+| 4096 | int8 | 16.0 | 2.80 | 6.00 | 1.32x |
+| 4096 | int4 | 8.0 | 3.76 | 2.23 | 0.98x |
+| 16384 | fp16 | 128.0 | 18.44 | 7.28 | 1.00x |
+| 16384 | int8 | 64.0 | 11.77 | 5.70 | 1.57x |
+| 16384 | int4 | 32.0 | 13.35 | 2.51 | 1.38x |
+| 65536 | fp16 | 512.0 | 90.15 | 5.96 | 1.00x |
+| 65536 | int8 | 256.0 | 52.75 | 5.09 | 1.71x |
+| 65536 | int4 | 128.0 | 56.33 | 2.38 | 1.60x |
 
-Halving the bytes does **not** halve the time: int8 reads half as much and lands only 1.26-1.43x
-faster, and int4 is slower than int8 because the nibble unpack costs more than the bytes it saves. The
-dequantisation is the work, not the traffic -- unlike the weights, where 2 bits per weight made decode
-bandwidth-bound and every byte removed was a byte of time.
+Halving the bytes does **not** halve the time: int8 reads half as much and lands 1.3-1.7x faster, and
+int4 is slower than int8 at every length because the nibble unpack costs more than the bytes it saves.
+The dequantisation is the work, not the traffic -- unlike the weights, where 2 bits per weight made
+decode bandwidth-bound and every byte removed was a byte of time. (These are single-threaded cache
+reads; §10 measures the same attention on the device pool, which roughly halves them.)
 
 That is fine for the actual goal. The cache compression is not bought for throughput, it is bought so
 that a 32k context exists at all; the number to hold onto is that a 262144-token context reads 12 GiB
@@ -588,8 +602,8 @@ instead of 6.3 GiB. Three things in it bear directly on the measurements above.
 FP16 KV cache". That is the same finding as §9.4, reached independently and from the other direction:
 our int8 cache reads half the bytes and wins only 1.26-1.43x in time, and int4 is *slower* than int8.
 Two independent measurements agreeing that compressing the cache buys capacity, not throughput, is the
-most useful result in this section. Their 18 KiB/token against our 48 KiB/token is the same arithmetic
-on a larger model (more heads, more layers), not a discrepancy.
+most useful result in this section. Their 18 KiB/token against our 12 KiB/token is the same arithmetic
+on a larger model (more layers, wider cache), not a discrepancy.
 
 **2. The mean-centering bias is implementable and exact.** They subtract a model-specific per-channel
 mean from K at cache-write time, calibrated once by `llama-kv-mean-center`, and note it is free
@@ -607,14 +621,14 @@ restores the true output. Both are implemented in `npu_kvcache.hpp` (`init(..., 
 
 | cache | peaked attention | diffuse attention |
 |---|---:|---:|
-| int8 K/V, symmetric | **0.693 %** | 1.166 % |
-| int8 K/V, centered | 1.267 % | 1.159 % |
-| int4 K / int8 V, symmetric | **0.843 %** | 1.616 % |
-| int4 K / int8 V, centered | 1.471 % | 1.639 % |
-| int4 K / int4 V, symmetric | 2.478 % | 3.722 % |
-| int4 K / int4 V, centered | 2.371 % | 3.730 % |
+| int8 K/V, symmetric | **0.222 %** | **1.479 %** |
+| int8 K/V, centered | 0.323 % | 1.598 % |
+| int4 K / int8 V, symmetric | **0.278 %** | **3.666 %** |
+| int4 K / int8 V, centered | 0.507 % | 3.567 % |
+| int4 K / int4 V, symmetric | 1.960 % | 10.999 % |
+| int4 K / int4 V, centered | 1.440 % | 10.489 % |
 
-Centering buys 0.1 points at 4-bit and costs 0.6-0.8 points at 8-bit on this model. Their own doc says
+Centering buys 0.5 points at 4-bit V and costs 0.1-0.2 at 8-bit on this model. Their own doc says
 the bias is model-specific and must be rebuilt when the model changes, which is consistent with this:
 the technique is sound, the gain is a property of the particular K distribution, and the K projection
 here has little per-channel DC to remove. So the switch defaults **off**, is available to A/B per
@@ -666,7 +680,91 @@ Untested and next, in order:
 5. Not attempted, and should not be claimed: CLA-style head sharing, or 2-bit VQ without a
    calibration set. Both need something a ternary-only file does not contain.
 
-## 10. Next steps, in order of expected payoff
+## 10. Attention itself, on the device
+
+Everything above measures the cache as a data structure. This is the block that uses it:
+`npu/include/npu_attention.hpp` runs a real attention layer -- q/k/v projections through the shipping
+ternary GEMV, RoPE, the GQA head mapping, softmax and V accumulation from the paged cache, the
+per-head query gate, the output projection, the block gate -- with the heads split across the worker
+pool. `npu/src/npu_attn_bench.cpp` measures it.
+
+Which tensors it uses matters, and this is where the §9 correction came from: block 3's `attn_q`
+(4096x2048, i.e. 8 heads of `[q 256 | gate 256]`), `attn_k` (512x2048), `attn_v` (512x2048),
+`attn_output` and `attn_gate`. Nothing about it is inferred from a fused tensor.
+
+### 10.1 Correctness, against an independent path
+
+The projections are shared (they are the kernel already validated in §5). Everything new -- RoPE, the
+4:1 GQA mapping, softmax, both gates, and the cache write/read -- is re-done in scalar f32 from the
+same projections, and the two are compared token by token as the cache grows:
+
+| token in cache | attn-only rel err | block output rel err | max abs dy |
+|---|---:|---:|---:|
+| 1 | -- | 0.170 % | 1.5e-03 |
+| 2 | 0.049 % | -- | -- |
+| 3 | 0.052 % | -- | -- |
+| 6 | 0.050 % | 0.254 % | 1.1e-03 |
+
+Two things came out of building this, both worth recording because both looked like kernel bugs:
+
+* **A fused q|gate layout breaks a packed-stride attention read.** With `attn_q` emitting `[q | gate]`
+  per head, the heads sit 2 x head_dim apart, so a reader that assumes `head_dim` stride uses gate
+  values as queries. It is invisible with one token in the cache -- softmax over one token is 1, so
+  the queries never matter -- and shows up as a 70 % error at the second token. `attention_range()`
+  now takes `q_stride` explicitly.
+* **A calibrated quantised cache must be flushed before it is read.** The int8 path stages the first
+  128 tokens to compute scales; a sequence shorter than that read back as zeros. `finalize()` now
+  exists for exactly this, and short-context attention uses it.
+
+### 10.2 Cost, split by where it goes
+
+One decode step of one attention layer, 2 workers, weights always ternary (`npu_attn_bench
+<model> 16384`):
+
+| cache depth | dtype | proj ms | rope ms | append ms | attn ms | out ms | total ms | MiB read |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 | fp16 | 0.31 | 0.004 | 0.038 | 0.07 | 0.14 | 0.57 | 0.0 |
+| 4096 | fp16 | 0.24 | 0.004 | 0.002 | 2.15 | 0.14 | 2.53 | 32.0 |
+| 4096 | int8 | 0.27 | 0.004 | 0.004 | 1.82 | 0.13 | 2.24 | 16.0 |
+| 4096 | int4 | 0.33 | 0.004 | 0.004 | 2.30 | 0.14 | 2.78 | 8.0 |
+| 16384 | fp16 | 0.30 | 0.004 | 0.002 | 9.58 | 0.17 | 10.06 | 128.0 |
+| 16384 | int8 | 0.24 | 0.004 | 0.003 | 6.91 | 0.15 | 7.31 | 64.0 |
+| 16384 | int4 | 0.37 | 0.005 | 0.004 | 7.83 | 0.15 | 8.36 | 32.0 |
+
+Read it as a ratio rather than a table. One attention block streams **3.7 MiB of weights** and turns
+them into ~0.5-0.6 ms of projection. Its cache read at 4096 tokens is 2.2 ms -- four times the weight
+stream -- and at 16384 it is 9.6 ms, **~30x the projection**. RoPE and the cache append are free by
+comparison (single-digit microseconds), which is the useful thing to know: there is no point optimising
+anything in this block except the score/accumulate loop.
+
+Scaled to the model: six attention layers of the measured per-layer cost, on top of the measured
+25.3 ms/token whole-model weight stream from §7.1 (the projections are already inside that 25.3 ms,
+so only the `attn` column is added):
+
+| context | attention, 6 layers, fp16 | same, int8 | total fp16 | total int8 | tok/s fp16 | tok/s int8 |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 | 0.4 ms | 0.5 ms | 25.7 ms | 25.8 ms | 38.9 | 38.8 |
+| 4096 | 12.9 ms | 10.9 ms | 38.2 ms | 36.2 ms | 26.2 | 27.6 |
+| 16384 | 57.5 ms | 41.5 ms | 82.8 ms | 66.8 ms | 12.1 | 15.0 |
+
+The right-hand columns are the part that matters, and they invert the weight-streaming story this repo
+started with: **at 16K, attention is 2.3x the entire cost of streaming all 476 MiB of weights for one
+token**, and it is the cache read, not the projections (§9.4 shows the same crossover from the cache
+side). The device is good at streaming weights; long context stops being a weight-streaming problem
+well before 16K. Quantising the cache is what buys the difference -- 1.6 ms per layer at 16K -- and
+int4 K/int8 V (§9.2) takes another quarter off the bytes, though the nibble unpack means 4-bit is no
+faster than 8-bit in practice (§9.4).
+
+These are shape-scaled across six identical layers rather than six measured ones, and one worker
+count (2). Both caveats are stated because they bound how far the numbers should be trusted, not
+because they change the conclusion: the crossover point moves, not its existence.
+
+Two honest limits: this is layer 3 only, applied with the same cost to all six (they have identical
+shapes, so this is a shape argument, not a measurement); and the cache here is fed synthetic hidden
+states, so the numbers are cost, not output quality. Quality is §9.2, which is exactly this mechanism
+with the reference attention beside it.
+
+## 11. Next steps, in order of expected payoff
 
 Revised by §5.5, §6, §8 and §9: decode is bandwidth-bound and the device wins there; prefill is
 compute-bound and at parity; the scheduling shape (a ticket per work item, one instance per core) is

@@ -30,6 +30,7 @@ engine on a real ternary LLM.
 | `src/npu_topology_bench.cpp` | grouped pool vs one instance per core, lockstep vs staggered pairs |
 | `src/npu_sched_bench.cpp` | scheduler dispatch: static split vs atomic tickets vs SPSC ring |
 | `src/npu_kv_bench.cpp` | KV cache: size arithmetic, quantisation quality, eviction, bytes read per decode step |
+| `src/npu_attn_bench.cpp` | attention as a device op: correctness vs an f32 path, cost split by projection/cache read |
 | `src/npu_quant_bench.cpp` | activation quantisation error per scheme, plus the cost of 4-bit/rot4 |
 
 `NpuDevice::sweep_slice(slice, n_slices, act_for, out_for)` is the one-instance-per-core path: static
