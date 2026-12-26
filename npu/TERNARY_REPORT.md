@@ -871,6 +871,29 @@ Panel kernel agreement with the row kernel: worst relative difference 2.5e-5 (L3
 (DRAM shape), which is float reassociation from a different summation order over 256 terms, not a
 decode difference.
 
+**Loader coverage.** The loader must first know how many bytes a row is, and it did not: for every
+K-quant except `Q6_K`, `ggml_row_bytes` returned 0, so a `Q4_K` file was mis-sized before any kernel
+ran. All twenty files in the set are now sized correctly, checked against the published block
+geometry and against each format's declared bits per weight (`npu/src/npu_formats_check.cpp`):
+
+| ggml type | block | bytes/block | bpw | status |
+|---|---:|---:|---:|---|
+| `q2_k` | 256 | 84 | 2.63 | sized |
+| `q3_k` | 256 | 110 | 3.44 | sized |
+| `q4_k` | 256 | 144 | 4.50 | **decoded**, row + panel |
+| `q5_k` | 256 | 176 | 5.50 | sized |
+| `q6_k` | 256 | 210 | 6.56 | sized |
+| `q8_k` | 256 | 292 | 9.13 | sized |
+| `iq4_xs` | 256 | 136 | 4.25 | sized, dispatched, not decoded |
+| `q8_0` | 32 | 34 | 8.50 | **decoded** |
+| `ptq1_0` | 128 | 28 | 1.75 | **decoded** (panel kernel, §7) |
+
+"IQ4_XS is sized and dispatched but not decoded" is deliberate. Its sub-block scale layout differs
+from `q4_K` (four-bit low parts in `scales_l`, two-bit high parts packed into `scales_h`), and there
+is no `IQ4_XS` file in this sandbox to check a decode against -- `drive.google.com` is unreachable
+here. Shipping an unvalidated decoder that returns plausible numbers is the failure mode this report
+has been built to avoid, so `format_decodable()` says no and the caller can say why.
+
 What this buys immediately: the loader no longer refuses a file for its block format. `q8_0`,
 `q4_k` and `iq4_xs` rows go through the same `gemv_any` dispatch as `ptq1_0`, with their own block
 scales as operands, and `q4_k` has both the row kernel and a 16-row panel kernel. What it does not

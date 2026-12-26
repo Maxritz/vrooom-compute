@@ -29,7 +29,7 @@
 
 namespace npu {
 
-enum class WeightFormat { Unknown, PTQ1_0, Q8_0, Q4_K };
+enum class WeightFormat { IQ4_XS, Unknown, PTQ1_0, Q8_0, Q4_K };
 
 struct FormatInfo {
     const char* name;
@@ -43,6 +43,7 @@ inline FormatInfo format_info(WeightFormat f) noexcept {
         case WeightFormat::PTQ1_0: return {"ptq1_0", 128, 28, 1.75};
         case WeightFormat::Q8_0:   return {"q8_0", 32, 34, 8.50};
         case WeightFormat::Q4_K:   return {"q4_k", 256, 144, 4.50};
+        case WeightFormat::IQ4_XS: return {"iq4_xs", 256, 136, 4.25};
         default:                   return {"unknown", 0, 0, 0.0};
     }
 }
@@ -52,11 +53,17 @@ inline WeightFormat weight_format_of(GGMLType t) noexcept {
         case GGMLType::PTQ1_0: return WeightFormat::PTQ1_0;
         case GGMLType::Q8_0:   return WeightFormat::Q8_0;
         case GGMLType::Q4_K:   return WeightFormat::Q4_K;
+        case GGMLType::IQ4_XS: return WeightFormat::IQ4_XS;
         default:               return WeightFormat::Unknown;
     }
 }
 
+// IQ4_XS is sized and dispatched but not decoded yet: there is no file in this sandbox to check a
+// decode against, and an unvalidated decoder is worse than a refusal. Keep the two questions apart.
 inline bool format_supported(WeightFormat f) noexcept { return f != WeightFormat::Unknown; }
+inline bool format_decodable(WeightFormat f) noexcept {
+    return f == WeightFormat::PTQ1_0 || f == WeightFormat::Q8_0 || f == WeightFormat::Q4_K;
+}
 
 // ---- fp16 helpers (scales arrive as ggml_half in every block format)
 inline float f16_to_f32(std::uint16_t h) noexcept {
