@@ -25,6 +25,7 @@ engine on a real ternary LLM.
 | `src/npu_head_bench.cpp` | exact vs screened head: bytes, ms, and top-1 agreement over N activations |
 | `src/npu_batch_bench.cpp` | measures the sweep, fits `SweepCost`, prices 1/2/4/8-stream batching |
 | `src/npu_isa_bench.cpp` | the ISA question: per-32 vs per-128 activation groups, `vpmaddubsw` vs `vpdpbusd` |
+| `src/npu_prefill_bench.cpp` | prefill (M = 1..512 tokens) and decode on the device, separately |
 
 Build (no cmake needed for the benchmarks):
 
@@ -86,3 +87,19 @@ Measured on an Ice Lake-SP Xeon: the wide group alone is **1.22× at 1 token and
 `vpmaddubsw` to `vpdpbusd` changes the time by **±1 %**. DP4A is real but it is not the lever:
 past the wide group the limit is the load/convert stream, not the integer pipe. `npu_isa_bench`
 prints both columns side by side on whatever machine it is run on.
+
+### Prefill vs decode (Zen 3 ISA level, 2 threads, Ternary-Bonsai-2 2B)
+
+Both sides AVX2-only: the NPU with `NPU_ISA_AVX2=1` (forces `vpmaddubsw`, the only path Zen 3 has),
+llama.cpp built `-mavx2 -mfma -mf16c`. CPU numbers are whole-model; NPU numbers are the device's
+weight stream and exclude attention/norm/SSM/sampling.
+
+| workload | CPU engine | Virtual NPU | ratio |
+|---|---:|---:|---:|
+| decode | 21.8 – 23.2 t/s | 25.8 – 34.2 t/s | **1.4 – 1.5×** |
+| prefill pp128 | 72.2 t/s | 70.2 – 76.6 t/s | ~1.05× |
+| prefill pp512 | 64.6 t/s | 72.4 – 78.9 t/s | ~1.16× |
+
+Decode is bandwidth-bound and the device wins it; prefill is compute-bound, the device is at
+parity, and the CPU engine's AVX-512 build reaches 2.2× its own AVX2 prefill on this host — which
+is exactly the lever Zen 3 does not have. See `TERNARY_REPORT.md` §6.

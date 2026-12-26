@@ -538,30 +538,43 @@ const char* ternary_act128_isa() noexcept {
 void gemm_ternary_act128(const std::uint8_t* codes, const std::uint16_t* scales,
                          const Act128* acts, float* y, std::size_t rows, std::size_t cols,
                          std::size_t n_tokens, WorkerPool* pool, std::size_t act_stride) noexcept {
-    if (rows == 0 || n_tokens == 0 || n_tokens > kMTokens) return;
+    if (rows == 0 || n_tokens == 0) return;
     const std::size_t astride = act_stride ? act_stride : cols / QK_PTQ1_0;
     const bool vnni = ternary_act128_isa()[0] == 'v';
+
+    // More than one tile of tokens is a prompt (prefill). It runs as ceil(M/8) full weight passes,
+    // NOT as one pass with the token tiles inside the row loop. That was implemented and measured
+    // both ways on a 2B model (npu_prefill_bench): the row-outer version keeps the weights in L1
+    // but re-reads the M-token activation band once per row, and that band is M x nb x 160 bytes --
+    // at M=512 it is 60x the weight bytes per row, so pp512 came out 1.86x slower. Chunking keeps
+    // the 8-token band L2-resident and holds a flat ~73 tok/s from M=32 to M=512.
+    for (std::size_t m0 = 0; m0 < n_tokens; m0 += kMTokens) {
+        const std::size_t mt = std::min(kMTokens, n_tokens - m0);
+        const Act128* at = acts + m0 * astride;
+        float* yt = y + m0 * rows;
+        auto run = [&](std::size_t r0, std::size_t r1) {
 #if NPU_VNNI_BODY
-    if (vnni) {
-#define NPU_VNNI_CASE(N) case N: dispatch_rows([&](std::size_t r0, std::size_t r1) { \
-        gemm_act128_vnni<N>(codes, scales, acts, y, rows, r0, r1, cols, astride); }, rows, pool); break;
-        switch (n_tokens) {
-            NPU_VNNI_CASE(1) NPU_VNNI_CASE(2) NPU_VNNI_CASE(3) NPU_VNNI_CASE(4)
-            NPU_VNNI_CASE(5) NPU_VNNI_CASE(6) NPU_VNNI_CASE(7) NPU_VNNI_CASE(8)
-            default: break;
-        }
+            if (vnni) {
+                switch (mt) {
+#define NPU_VNNI_CASE(N) case N: gemm_act128_vnni<N>(codes, scales, at, yt, rows, r0, r1, cols, astride); break;
+                    NPU_VNNI_CASE(1) NPU_VNNI_CASE(2) NPU_VNNI_CASE(3) NPU_VNNI_CASE(4)
+                    NPU_VNNI_CASE(5) NPU_VNNI_CASE(6) NPU_VNNI_CASE(7) NPU_VNNI_CASE(8)
 #undef NPU_VNNI_CASE
-        return;
-    }
+                    default: break;
+                }
+                return;
+            }
 #endif
-#define NPU_FOLD_CASE(N) case N: dispatch_rows([&](std::size_t r0, std::size_t r1) { \
-        gemm_act128_fold<N>(codes, scales, acts, y, rows, r0, r1, cols, astride); }, rows, pool); break;
-    switch (n_tokens) {
-        NPU_FOLD_CASE(1) NPU_FOLD_CASE(2) NPU_FOLD_CASE(3) NPU_FOLD_CASE(4)
-        NPU_FOLD_CASE(5) NPU_FOLD_CASE(6) NPU_FOLD_CASE(7) NPU_FOLD_CASE(8)
-        default: break;
-    }
+            switch (mt) {
+#define NPU_FOLD_CASE(N) case N: gemm_act128_fold<N>(codes, scales, at, yt, rows, r0, r1, cols, astride); break;
+                NPU_FOLD_CASE(1) NPU_FOLD_CASE(2) NPU_FOLD_CASE(3) NPU_FOLD_CASE(4)
+                NPU_FOLD_CASE(5) NPU_FOLD_CASE(6) NPU_FOLD_CASE(7) NPU_FOLD_CASE(8)
 #undef NPU_FOLD_CASE
+                default: break;
+            }
+        };
+        dispatch_rows(run, rows, pool);
+    }
 }
 
 } // namespace npu

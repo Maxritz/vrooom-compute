@@ -262,10 +262,54 @@ many bytes it sums (a strided preview of 2 of 16 blocks still walks the row), an
 there is nothing to average over, so the cheap previews rank rows wrongly. The exact head is
 therefore the default in `NpuDevice::lm_head`; screening stays as a measured, opt-in path.
 
-## 6. Next steps, in order of expected payoff
+## 6. Prefill vs decode, against the CPU engine (Zen 3 ISA level)
 
-Revised again by §5.5: bandwidth is the whole story at batch 1, arithmetic is the whole story above
-it, and the integer pipe is no longer the limit.
+Both sides restricted to the Zen 3 instruction set: the NPU is compiled `-mavx2 -mfma -mf16c` and
+run with `NPU_ISA_AVX2=1`, which forces the `vpmaddubsw` fold and disables the `vpdpbusd`
+dispatch; the CPU engine is llama.cpp built `-mavx2 -mfma -mf16c` (no AVX-512 anywhere). Same
+box, same 2 threads, same model file. CPU figures are `llama-bench`, 2–3 reps.
+
+| workload | CPU engine `pp/tg` | Virtual NPU (weights only) | ratio |
+|---|---:|---:|---:|
+| decode, 1 token per pass | **21.8 – 23.2 t/s** | **25.8 – 34.2 t/s** (median 32.8) | **1.4 – 1.5x** |
+| prefill pp128 | 72.2 t/s | 70.2 – 76.6 t/s (median 75.6) | ~1.05x |
+| prefill pp512 | 64.6 t/s | 72.4 – 78.9 t/s (median 74.7) | ~1.16x |
+
+The NPU column excludes attention, norms, RoPE, the SSM state update and sampling, which the CPU
+column includes. For decode those are a few percent, so the **decode win is real: the device's
+weight stream runs ~1.5x the engine's**. For prefill the omission is not small — attention grows
+with prompt length — so read the pp rows as *parity at best*, and the honest claim is that the
+CPU engine's prefill and this device's prefill kernels are the same speed on this ISA.
+
+### 6.1 Where the prefill ceiling comes from, measured
+
+Prefill on the device holds a flat **~75 tok/s from pp32 to pp512** and costs ~34–45 % of a decode
+step per prompt token. Two structural facts explain the ceiling, and both are measurable:
+
+* **The activation stream, not the weight stream, becomes the limit.** With an int8 activation per
+  weight per token, the M-token activation band for one tensor is `M x nb x 160 B`. A prefill
+  kernel that keeps weights in L1 and iterates token tiles *inside* the row loop re-reads that band
+  once per row — at M=512, 60x the weight bytes. Implemented, measured, and 1.86x **slower** than
+  chunking (pp512: 13.2 s vs 7.1 s). It is gone; `gemm_ternary_act128` runs prompts as
+  ceil(M/8) eight-token weight passes, which keeps the band L2-resident and stays flat.
+* **Prefill is compute-bound, so lanes beat bytes.** On the same host the CPU engine's AVX-512+VNNI
+  build reaches **pp128 148.4 / pp512 160.2 t/s — 2.2x its own AVX2 build**, while its decode only
+  goes 22 → 36 t/s (+66 %). Prefill is where a wider vector pays, and Zen 3 has no wider vector.
+
+### 6.2 Zen 3 safety, verified rather than asserted
+
+The AVX-512/VNNI body is compiled into the same binary, so the claim "a Zen 3 CPU never executes
+it" needs checking. `objdump` over the linked benchmark shows zmm/vpdpbusd instructions **only**
+inside `gemm_act128_vnni<1..8>` (4–32 instructions each, one instantiation per token tile);
+every other symbol is AVX2/ymm. Those symbols are reachable only through a CPUID gate
+(`cpu_caps().avx512_vnni`), so on Zen 3 the path cannot be entered, and `NPU_ISA_AVX2=1` forces
+the fold even on hardware that has VNNI.
+
+## 7. Next steps, in order of expected payoff
+
+Revised by §5.5 and §6: decode is bandwidth-bound and the device already wins there; prefill is
+compute-bound and the device is at parity, which is where a wider vector would pay if the target
+had one.
 
 1. **1.75 bpw repack** (10 trits per 16-bit word instead of 2 bits) — a straight 12 % off the
    bandwidth-bound case, and the only change that helps single-stream decode.

@@ -37,7 +37,7 @@ add_executable(npu_ternary_bench src/npu_ternary_bench.cpp)
 target_link_libraries(npu_ternary_bench PRIVATE npu_core)
 
 # Device-level benches: speculative/multi-token sweeps, output-head screening, continuous batching.
-foreach(bench npu_spec_bench npu_head_bench npu_batch_bench npu_isa_bench)
+foreach(bench npu_spec_bench npu_head_bench npu_batch_bench npu_isa_bench npu_prefill_bench)
     add_executable(${bench} src/${bench}.cpp)
     target_link_libraries(${bench} PRIVATE npu_core)
 endforeach()
