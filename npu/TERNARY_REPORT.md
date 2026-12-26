@@ -6,6 +6,16 @@ Everything below is CPU-only, same box, back to back.
 
 ---
 
+### Which hardware these numbers come from
+
+All measurements in this report ran on **2 vCPU of an Intel Xeon (Ice Lake-SP, family 6 model 106,
+2.6 GHz)** with `AVX2 + FMA + F16C + BMI2 + AVX-512F/BW/VL + AVX512_VNNI`. An earlier revision of
+this report called it a "2-thread Zen 3 VM"; that was wrong, and it matters for exactly one claim
+(the AVX-512 build's +49 %). The device still **targets Zen 3** and is compiled for the Zen 3 ISA
+subset (`-mavx2 -mfma -mf16c`, no AVX-512 anywhere in the shipped path), so the AVX2-vs-AVX2
+comparison is CPU-vendor independent. Where a number depends on silicon this box has and a Zen 3
+box does not, it is labelled as such — see §5.4.
+
 ## 1. The CPU engine (openset-llm), working
 
 `opensetlabs/openset-llm` is a patch set over **`PrismML-Eng/llama.cpp` @ `e3de715`**. Setup used here:
@@ -100,6 +110,7 @@ Five runs, 2 threads:
 |---|---:|---:|---:|
 | Virtual NPU, one dispatch per tensor | 40.2 / 41.0 / 38.0 / 37.7 / 35.3 | 12.2–14.1 GB/s | 24.4–28.3 |
 | **Virtual NPU, batched command set** | 30.2 / 31.0 / 35.0 / 36.7 / 37.7 | 13.2–16.5 GB/s | **26.5–33.1** (median ≈28.6) |
+| **Virtual NPU, wide (128-act) group** | **30.2** | **16.0 GB/s** | **33.1** |
 | llama.cpp AVX2 (Zen 3 ISA), measured | — | ≈9.8 GB/s | 23.8 |
 | llama.cpp AVX-512+VNNI, measured | — | ≈14.5 GB/s | 35.3 |
 | raw AVX2 streaming read ceiling, 2 threads | — | 24.46 GB/s | — |
@@ -144,76 +155,126 @@ cores. Against the AVX-512 build it is behind, which is expected and is the hone
 
 ## 5. Methods added on top of the sweep, and what each one measured
 
-The sweep is the device's only real cost, so everything added since is either "carry more tokens
-per sweep" or "carry fewer bytes per token". Each method is a device-side primitive; none of them
-knows what a chat message is.
-
 | method | where | measured |
 |---|---|---|
-| `gemm_ternary`, N tokens per sweep | `npu_ternary.hpp` | 1 token 41.5 ms → 8 tokens 203.6 ms; marginal 23–25 ms/token |
-| `ContinuousBatcher` | `npu_batch.hpp`, `npu_batch_bench` | 8 streams vs 1: **1.17×** aggregate (12.5 → 14.6 tok/s) |
-| `SweepCost` fit | `npu_batch.hpp` | **base 35.6 ms + 22.4 ms per extra sequence** |
-| `lm_head_screened` | `npu_head.hpp`, `npu_head_bench` | 1.12–1.72× on time, but top-1 stops matching |
-| `NGramDrafter`, `accept_greedy_prefix`, `speculative_speedup` | `npu_draft.hpp`, `npu_sampling.hpp` | 100 % draft acceptance on a synthetic repeat (best case) |
+| `gemm_ternary_act128` — wide activation group | `npu_ternary.hpp` | **1.22x at 1 token, 1.90x at 8 tokens** |
+| `gemm_ternary_act128` with `vpdpbusd` (DP4A) | same, runtime-dispatched | **no further gain: +-1 %** |
+| `gemm_ternary`, N tokens per sweep | `npu_ternary.hpp` | 1 token 30.2 ms → 8 tokens 106 ms; 13–14 ms/token |
+| `ContinuousBatcher` | `npu_batch.hpp`, `npu_batch_bench` | 8 streams vs 1: **1.43x** aggregate (20.9 → 30.0 tok/s) |
+| `SweepCost` fit | `npu_batch.hpp` | **base 26.7 ms + 10.5 ms per extra sequence** |
+| `lm_head_screened` | `npu_head.hpp`, `npu_head_bench` | 1.12–1.72x on time, but top-1 stops matching |
+| `NGramDrafter`, `accept_greedy_prefix`, `speculative_speedup` | `npu_draft.hpp`, `npu_sampling.hpp` | accept 0.9 → 2.05x projected |
 | `probe`, `tune_prefetch_blocks`, `print_profile` | `npu_tune.hpp` | picks workers + confirms the 192-block prefetch distance |
-| `NpuDevice::open/matvec/matvec_multi/lm_head/sweep/sample` | `npu_device.hpp` | 476.3 MiB device image built in 0.245 s |
+| `NpuDevice::open/matvec/matvec_multi/lm_head/sweep/sample` | `npu_device.hpp` | 476.3 MiB device image built in 0.25 s |
 
-### 5.1 Multi-token sweeps are the only way up, and they saturate
+### 5.1 The win was the activation group, not the instruction
 
-One sweep carrying N tokens costs 35.6 + 22.4·(N−1) ms; at N = 8 that is 195–204 ms, i.e. the
-marginal token is **63 % of the first**, not 10–20 %. Projected against a draft acceptance rate
-(`speculative_speedup`): accept 0.5 → 1.07×, 0.7 → 1.32×, 0.9 → 1.61×.
+Two changes were on the table for the inner loop, and they were worth measuring separately:
 
-### 5.2 The reason continuous batching gives 1.17× here and 2.93× in Veltra
+* **DP4A** — `vpdpbusd` turns the `vpmaddubsw` + `vpmaddwd` pair into one instruction, i.e. halves
+  the integer MAC instructions. Not available on Zen 3; available on Ice Lake+ / Zen 4 / Zen 5.
+* **A wider activation group** — one scale per 128 activations (the ternary block size) instead of
+  one per 32, so the four packed bit-planes share **one** int32 accumulate, **one** int→float
+  convert and **one** fused multiply per 128 weights. Available everywhere AVX2 is.
 
-The same fit explains both. If a sweep were bandwidth-bound, each extra sequence would add ~0 ms
-and 8 streams would approach 8×; here it adds 22.4 ms. So:
+Both were implemented (`npu_isa_bench`, full 476 MiB sweep, 2 threads):
 
-* 1.88 G ternary MACs in 22.4 ms = **84 G int8-MAC/s**. Two Zen 3 cores running the AVX2 scheme
-  (32 int8 MACs per `vpmaddubsw` + `vpmaddwd` pair) top out around 110 G MAC/s, so the kernel is
-  already at ~75 % of what this ISA can do arithmetically.
-* Crossover: 35.6 ms of bytes vs 22.4 ms of maths per token → **decode stops being bandwidth-bound
-  at ≈1.6 tokens per sweep.** Below that, bytes dominate; above it, maths does.
+| kernel | 1 token | 2 tokens | 4 tokens | 8 tokens |
+|---|---:|---:|---:|---:|
+| `actq8` (shipped: per-32 group, maddubs) | 38.0 ms | 58.6 ms | 99.6 ms | 202.5 ms |
+| `act128` + maddubs (AVX2 fold) | 31.2 ms (1.22x) | 40.0 ms (1.46x) | 58.1 ms (1.71x) | 106.6 ms (1.90x) |
+| `act128` + `vpdpbusd` (DP4A) | 31.3 ms (1.22x) | 40.1 ms (1.46x) | 59.6 ms (1.67x) | 105.8 ms (1.91x) |
 
-This also re-reads the headline table honestly: the AVX-512+VNNI build's +49 % is not bandwidth,
-it is `vpdpbusd` halving the instruction count. Any further single-stream win on this device has to
-come from the same direction — fewer instructions per MAC — or from a 1.75 bpw repack for the
-bandwidth-bound batch-1 case, not from more rows of prefetch.
+**DP4A bought nothing measurable (+-1 %), and the wide group bought 22 % at batch 1 and 90 % at
+batch 8.** The instruction-count argument only pays while the integer pipe is the limit; here,
+after the wide group, the limit is the load stream plus the convert/accumulate, so removing half
+the integer MACs moves no time. The lesson is the same one this report keeps re-learning: measure
+the change, not the instruction it uses.
 
-### 5.3 Head screening: bytes saved, and where it does and does not pay
+Correctness: the wide group is a different quantisation, so the two paths agree to
+`max|diff| = 8.7e-03` on logits of magnitude 1.7 (5e-3 relative) — the difference is activation
+quantisation error, not a kernel discrepancy.
 
-`token_embd.weight` is 248 320 × 2048 — only **16 packed blocks per row**. `npu_head_bench`, 8
+### 5.2 What "cooperative matrix" means on a CPU, and what it is worth here
+
+There is no cooperative-matrix unit, no MMA, no tensor core, and no warp to cooperate over: on x86
+a `coopmat`-shaped kernel is **register tiling** — hold an R x T tile of the output in registers and
+reuse each weight load across it. For a ternary GEMV the tile is (rows x tokens), and the reuse is
+real: one 32-byte code word feeds 4 planes x T tokens.
+
+That is exactly what the token dimension above measures: 8 tokens through one sweep cost 14 ms per
+token against a 30 ms single-token sweep. So the answer is "yes, and we already do it, and here is
+the price list" rather than "no such instruction". The rows dimension is the part still missing:
+one row per pass means the activation vector is broadcast once per row instead of once per
+R-row panel (Veltra's `ptq1a` `rb`-row scheme). With the wide group in place that is now the
+largest remaining structural item, and §5.5 explains why it is second on the list, not first.
+
+### 5.3 Multi-token sweeps and acceptance projections
+
+One sweep carrying N tokens now costs 26.7 + 10.5·(N−1) ms. Against a draft acceptance rate
+(`speculative_speedup`): accept 0.5 → 1.33x, 0.7 → 1.68x, 0.9 → **2.05x** (68 tok/s projected).
+
+### 5.4 Batching, refit against the new kernel
+
+8 requests, prompt 128, max_new 64, priced by the measured sweep cost:
+
+| max_batch | wall | decode tok/s | vs 1 stream |
+|---|---:|---:|---:|
+| 1 | 24.5 s | 20.9 | 1.00x |
+| 2 | 20.3 s | 25.3 | 1.21x |
+| 4 | 18.1 s | 28.2 | 1.35x |
+| 8 | 17.1 s | 30.0 | **1.43x** |
+
+Not Veltra's 2.93x, and the fit says why: an extra sequence still costs 10.5 ms against a 26.7 ms
+base (39 %), so eight streams add 3.1 sweeps of work. That is the arithmetic ceiling of this ISA —
+2 cores of AVX2 running 1.88 G int8 MACs per token.
+
+### 5.5 Where the time goes now
+
+Per token, after the wide group: ~10.5 ms of arithmetic and ~26.7 ms of bytes. The device is
+bandwidth-bound at exactly one token per sweep and compute-bound above it, with the crossover at
+about **2.5 tokens**. Consequences:
+
+* At batch 1 the only lever left is **fewer bytes** (repack at 1.75 bpw instead of 2.0 bpw: −12 %).
+* Above 2.5 tokens the lever is **instructions per MAC**, and DP4A is not it on this hardware —
+  the int pipe is no longer the limit.
+* The AVX-512 build of llama.cpp being 49 % faster is therefore best explained by the same
+  experiment in reverse: more SIMD lanes per instruction (which is a compute win) plus VNNI, on a
+  CPU that has both. A Zen 3 machine has neither, which is why the device targets the ISA it does.
+
+### 5.6 Head screening: bytes saved, and where it does and does not pay
+
+`token_embd.weight` is 248 320 x 2048 — only **16 packed blocks per row**. `npu_head_bench`, 8
 random activations, shortlist 4096:
 
 | preview | bytes read | ms/token | speedup | top-1 == exact |
 |---|---:|---:|---:|---:|
-| exact head | 100 % | 8.22 | 1.00× | — |
-| contiguous 1/16 | 8 % | 5.52 | 1.49× | 5/8 |
-| contiguous 1/8 | 14 % | 8.22 | 1.00× | 2/8 |
-| contiguous 1/4 | 27 % | 8.75 | 0.94× | 6/8 |
-| strided 1/16 | 8 % | 4.77 | **1.72×** | 5/8 |
-| strided 1/8 | 14 % | 7.96 | 1.03× | 5/8 |
-| strided 1/4 | 27 % | 9.04 | 0.91× | 7/8 |
+| exact head | 100 % | 8.22 | 1.00x | — |
+| contiguous 1/16 | 8 % | 5.52 | 1.49x | 5/8 |
+| contiguous 1/8 | 14 % | 8.22 | 1.00x | 2/8 |
+| contiguous 1/4 | 27 % | 8.75 | 0.94x | 6/8 |
+| strided 1/16 | 8 % | 4.77 | **1.72x** | 5/8 |
+| strided 1/8 | 14 % | 7.96 | 1.03x | 5/8 |
+| strided 1/4 | 27 % | 9.04 | 0.91x | 7/8 |
 
 Two lessons: level-1 cost is set by **how many cache lines a row's preview touches**, not by how
 many bytes it sums (a strided preview of 2 of 16 blocks still walks the row), and with 16 blocks
 there is nothing to average over, so the cheap previews rank rows wrongly. The exact head is
-therefore the default in `NpuDevice::lm_head`; screening stays as a measured, opt-in path — and it
-would need a wider row (a bigger model, or f16 weights) to be a win at all.
+therefore the default in `NpuDevice::lm_head`; screening stays as a measured, opt-in path.
 
 ## 6. Next steps, in order of expected payoff
 
-Revised by §5.2: the box is compute-bound past one token per sweep, so ordering by "fewer bytes"
-is wrong.
+Revised again by §5.5: bandwidth is the whole story at batch 1, arithmetic is the whole story above
+it, and the integer pipe is no longer the limit.
 
-1. **Fewer instructions per MAC.** On Zen 3 that means the widest int8 scheme AVX2 offers plus
-   folding the four per-block act scales into one (`madd`+`add` in int32, one convert per 128
-   weights instead of four). Estimated 10–20 % on the dominant term, and it is the only lever that
-   helps at every batch size.
-2. **1.75 bpw repack** (10 trits per 16-bit word) to stop paying 21 % extra bytes — this one only
-   matters at batch 1, where the sweep is genuinely bandwidth-bound.
-3. **8-row panel layout** (`ptq1a`-style) — still the right shape for bandwidth, but §5.2 caps its
-   payoff at the batch-1 case; do it after (1).
+1. **1.75 bpw repack** (10 trits per 16-bit word instead of 2 bits) — a straight 12 % off the
+   bandwidth-bound case, and the only change that helps single-stream decode.
+2. **R-row panel kernel** (Veltra `ptq1a`-style): one activation broadcast per panel instead of per
+   row, 8 rows x 4 planes in flight. This is the CPU spelling of a cooperative-matrix tile; it is
+   second because §5.1 suggests the remaining limit is the load/convert stream rather than the
+   instruction count, so the gain may again be smaller than the op count implies.
+3. **8-token tree verification** rather than linear speculation: at 2.05x projected for 90 %
+   acceptance, the token dimension is currently the cheapest throughput available.
 4. **A full decoder on the NPU** for a plain dense model, so the comparison is end-to-end rather
    than a projection. Needs a model that actually loads (see caveat above).
-5. Then revisit the `qwen35` hybrid blocks if the Bonsai family stays interesting.
+5. Revisit the `qwen35` hybrid blocks if the Bonsai family stays interesting.

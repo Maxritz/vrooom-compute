@@ -1,6 +1,10 @@
 #include "npu_ternary.hpp"
 #include "npu_platform.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
 #include <cstring>
 
 namespace npu {
@@ -383,6 +387,181 @@ void gemv_ternary_ref(const BlockPTQ1_0* W, const float* x, float* y,
         }
         y[r] = acc;
     }
+}
+
+
+// =============================================================================================
+// Per-128 activation layout: one convert per ternary block, and vpdpbusd where the CPU has it.
+//
+// Two kernel bodies over the same data, chosen once at load time (Veltra's NB_MODE 0/1 idea):
+//   fold   vpmaddubsw + vpmaddwd, four planes summed in int32, one convert      (every x86-64 AVX2)
+//   vnni   vpdpbusd, four planes accumulated in one integer register            (Zen 4/5, ICL+)
+// Zen 3 has neither AVX512-VNNI nor AVX-VNNI, so it takes `fold`; that is the whole answer to
+// "can the NPU use DP4A" on a Zen 3 machine: no, the instruction does not exist there.
+// =============================================================================================
+#if defined(__GNUC__) && !defined(_MSC_VER)
+#define NPU_TARGET_VNNI_ATTR __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
+#define NPU_VNNI_BODY 1
+#else
+#define NPU_TARGET_VNNI_ATTR
+#define NPU_VNNI_BODY 0
+#endif
+
+void quantize_acts128(const float* x, Act128* out, std::size_t cols) noexcept {
+    const std::size_t nb = cols / QK_PTQ1_0;
+    for (std::size_t b = 0; b < nb; ++b) {
+        const float* src = x + b * QK_PTQ1_0;
+        float amax = 0.0f;
+        for (std::size_t i = 0; i < QK_PTQ1_0; ++i) amax = std::max(amax, std::fabs(src[i]));
+        const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+        const float inv   = scale > 0.0f ? 1.0f / scale : 0.0f;
+        BlockQ8_0 tmp[QK_PTQ1_0 / 32];
+        quantize_q8_0(src, tmp, QK_PTQ1_0);          // reuse the Q8 quantiser's rounding
+        std::int32_t sum = 0;
+        for (std::size_t s = 0; s < 4; ++s)
+            for (std::size_t j = 0; j < 32; ++j) {
+                int q = static_cast<int>(std::lrint(src[s * 32 + j] * inv));
+                q = std::max(-127, std::min(127, q));
+                out[b].q[s * 32 + j] = static_cast<std::int8_t>(q);
+                sum += q;
+            }
+        out[b].scale = scale;
+        out[b].sum   = sum;
+    }
+}
+
+namespace {
+
+// The {+1} bias is removed from the summed lanes, never per lane: each int32 lane holds 1/8 of the
+// dot product, so subtracting the act sum in every lane would cost eight times too much.
+//
+// Written as a macro rather than a shared lambda because the two bodies must be compiled under
+// different -mattr sets: sharing one instantiation would leave AVX-512 instructions in the path a
+// Zen 3 CPU also takes.
+#define NPU_ACT128_ROW_LOOP(DOT)                                                               \
+    const __m256i m03 = _mm256_set1_epi8(0x03);                                                \
+    for (std::size_t r = row0; r < row1; ++r) {                                                \
+        const std::uint8_t*  cb = codes  + r * nb * kTernaryPackedBlockBytes;                   \
+        const std::uint16_t* sb = scales + r * nb;                                             \
+        __m256 acc[NT];                                                                        \
+        float  bias[NT];                                                                       \
+        for (std::size_t t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); bias[t] = 0.0f; }  \
+        for (std::size_t b = 0; b < nb; ++b) {                                                 \
+            prefetch_t0(cb + (b + 192) * kTernaryPackedBlockBytes);                             \
+            const __m256i v  = _mm256_loadu_si256(                                             \
+                reinterpret_cast<const __m256i*>(cb + b * kTernaryPackedBlockBytes));           \
+            const __m256i p0 = _mm256_and_si256(v, m03);                                        \
+            const __m256i p1 = _mm256_and_si256(_mm256_srli_epi16(v, 2), m03);                  \
+            const __m256i p2 = _mm256_and_si256(_mm256_srli_epi16(v, 4), m03);                  \
+            const __m256i p3 = _mm256_and_si256(_mm256_srli_epi16(v, 6), m03);                  \
+            const float dpt = f16_to_f32(sb[b]);                                                \
+            for (std::size_t t = 0; t < NT; ++t) {                                             \
+                const Act128& a = acts[t * astride + b];                                             \
+                const __m256i i = (DOT)(p0, p1, p2, p3, a);                                     \
+                const float d = dpt * a.scale;                                                  \
+                acc[t]  = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i), _mm256_broadcast_ss(&d), acc[t]); \
+                bias[t] += d * static_cast<float>(a.sum);                                        \
+            }                                                                                   \
+        }                                                                                       \
+        for (std::size_t t = 0; t < NT; ++t)                                                    \
+            y[t * y_stride + r] = hsum_f32(acc[t]) - bias[t];                                    \
+    }
+
+// AVX2: four planes, four maddubs/madd pairs, one int32 sum (every x86-64 with AVX2)
+inline __m256i fold_planes(const __m256i p0, const __m256i p1, const __m256i p2, const __m256i p3,
+                           const Act128& a) noexcept {
+    const __m256i ones = _mm256_set1_epi16(1);
+    auto m = [&](const __m256i p, int s) {
+        return _mm256_madd_epi16(_mm256_maddubs_epi16(
+                   p, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.q + 32 * s))), ones);
+    };
+    return _mm256_add_epi32(_mm256_add_epi32(m(p0, 0), m(p1, 1)),
+                            _mm256_add_epi32(m(p2, 2), m(p3, 3)));
+}
+
+#if NPU_VNNI_BODY
+// DP4A: four planes, four vpdpbusd into ONE integer register (Zen 4/5, Ice Lake+)
+inline __m256i vnni_planes(const __m256i p0, const __m256i p1, const __m256i p2, const __m256i p3,
+                           const Act128& a) noexcept {
+    __m256i acc = _mm256_setzero_si256();
+    acc = _mm256_dpbusd_epi32(acc, p0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.q)));
+    acc = _mm256_dpbusd_epi32(acc, p1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.q + 32)));
+    acc = _mm256_dpbusd_epi32(acc, p2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.q + 64)));
+    acc = _mm256_dpbusd_epi32(acc, p3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.q + 96)));
+    return acc;
+}
+
+template <std::size_t NT>
+NPU_TARGET_VNNI_ATTR void gemm_act128_vnni(const std::uint8_t* codes, const std::uint16_t* scales,
+                                           const Act128* acts, float* y, std::size_t y_stride,
+                                           std::size_t row0, std::size_t row1, std::size_t cols,
+                                           std::size_t astride) noexcept {
+    const std::size_t nb = cols / QK_PTQ1_0;
+    auto dot = [](const __m256i p0, const __m256i p1, const __m256i p2, const __m256i p3,
+                  const Act128& a) { return vnni_planes(p0, p1, p2, p3, a); };
+    NPU_ACT128_ROW_LOOP(dot)
+}
+#endif
+
+template <std::size_t NT>
+void gemm_act128_fold(const std::uint8_t* codes, const std::uint16_t* scales,
+                      const Act128* acts, float* y, std::size_t y_stride,
+                      std::size_t row0, std::size_t row1, std::size_t cols,
+                      std::size_t astride) noexcept {
+    const std::size_t nb = cols / QK_PTQ1_0;
+    NPU_ACT128_ROW_LOOP(fold_planes)
+}
+
+template <class Body>
+void dispatch_rows(Body&& body, std::size_t rows, WorkerPool* pool) noexcept {
+    if (pool && pool->size() > 1) {
+        pool->parallel_for(rows, [&](std::size_t r0, std::size_t r1, WorkerContext&) {
+            body(r0, r1);
+        });
+    } else {
+        body(0, rows);
+    }
+}
+
+#undef NPU_ACT128_ROW_LOOP
+
+} // namespace
+
+const char* ternary_act128_isa() noexcept {
+#if NPU_VNNI_BODY
+    const CpuCaps& c = cpu_caps();
+    if (c.avx512_vnni && c.avx512vl && !getenv("NPU_ISA_AVX2")) return "vpdpbusd";
+#endif
+    return "vpmaddubsw";
+}
+
+void gemm_ternary_act128(const std::uint8_t* codes, const std::uint16_t* scales,
+                         const Act128* acts, float* y, std::size_t rows, std::size_t cols,
+                         std::size_t n_tokens, WorkerPool* pool, std::size_t act_stride) noexcept {
+    if (rows == 0 || n_tokens == 0 || n_tokens > kMTokens) return;
+    const std::size_t astride = act_stride ? act_stride : cols / QK_PTQ1_0;
+    const bool vnni = ternary_act128_isa()[0] == 'v';
+#if NPU_VNNI_BODY
+    if (vnni) {
+#define NPU_VNNI_CASE(N) case N: dispatch_rows([&](std::size_t r0, std::size_t r1) { \
+        gemm_act128_vnni<N>(codes, scales, acts, y, rows, r0, r1, cols, astride); }, rows, pool); break;
+        switch (n_tokens) {
+            NPU_VNNI_CASE(1) NPU_VNNI_CASE(2) NPU_VNNI_CASE(3) NPU_VNNI_CASE(4)
+            NPU_VNNI_CASE(5) NPU_VNNI_CASE(6) NPU_VNNI_CASE(7) NPU_VNNI_CASE(8)
+            default: break;
+        }
+#undef NPU_VNNI_CASE
+        return;
+    }
+#endif
+#define NPU_FOLD_CASE(N) case N: dispatch_rows([&](std::size_t r0, std::size_t r1) { \
+        gemm_act128_fold<N>(codes, scales, acts, y, rows, r0, r1, cols, astride); }, rows, pool); break;
+    switch (n_tokens) {
+        NPU_FOLD_CASE(1) NPU_FOLD_CASE(2) NPU_FOLD_CASE(3) NPU_FOLD_CASE(4)
+        NPU_FOLD_CASE(5) NPU_FOLD_CASE(6) NPU_FOLD_CASE(7) NPU_FOLD_CASE(8)
+        default: break;
+    }
+#undef NPU_FOLD_CASE
 }
 
 } // namespace npu

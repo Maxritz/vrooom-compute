@@ -39,17 +39,13 @@ float sane_random(std::uint32_t& s) {
 // One whole-model sweep carrying `nt` tokens. Activations are quantized once outside the timer.
 double time_sweep(const NpuDevice& dev, std::size_t nt, WorkerPool& pool, int reps) {
     constexpr std::size_t kMaxCols = 8192;
-    std::vector<std::vector<BlockQ8_0>>    ab(nt);
-    std::vector<std::vector<std::int32_t>> as(nt);
-    std::vector<ActQ8>                     acts(nt);
-    std::vector<float>                     xs(nt * kMaxCols);
+    const std::size_t stride = kMaxCols / QK_PTQ1_0;
+    std::vector<Act128> acts(nt * stride);
+    std::vector<float>  xs(nt * kMaxCols);
     for (std::size_t t = 0; t < nt; ++t) {
         std::uint32_t s = 12345u + static_cast<std::uint32_t>(t) * 7919u;
         for (std::size_t i = 0; i < kMaxCols; ++i) xs[t * kMaxCols + i] = sane_random(s);
-        ab[t].assign(kMaxCols / QK8_0, BlockQ8_0{});
-        as[t].assign(kMaxCols / QK8_0, 0);
-        acts[t] = ActQ8{ab[t].data(), as[t].data()};
-        quantize_acts(xs.data() + t * kMaxCols, acts[t], kMaxCols);
+        quantize_acts128(xs.data() + t * kMaxCols, acts.data() + t * stride, kMaxCols);
     }
     std::vector<std::vector<float>> y(nt);
     for (auto& v : y) v.resize(1 << 16);
@@ -59,7 +55,8 @@ double time_sweep(const NpuDevice& dev, std::size_t nt, WorkerPool& pool, int re
         const Clock::time_point t0 = Clock::now();
         for (const auto& d : dev.tensors()) {
             if (y[0].size() < d.rows * nt) for (auto& v : y) v.resize(d.rows * nt);
-            gemm_ternary(d.codes, d.scales, acts.data(), y[0].data(), d.rows, d.cols, nt, &pool);
+            gemm_ternary_act128(d.codes, d.scales, acts.data(), y[0].data(), d.rows, d.cols, nt,
+                                &pool, stride);
         }
         best = std::min(best, ms_since(t0));
     }

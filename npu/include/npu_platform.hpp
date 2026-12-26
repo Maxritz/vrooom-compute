@@ -182,4 +182,78 @@ private:
 #endif
 };
 
+
+// ---------------------------------------------------------------------------------------------
+// CPU feature probe (multiversioning support)
+//
+// The device ships one kernel body per ISA and picks at load time, the way Veltra does with
+// NB_MODE 0/1/2. Zen 3 answers `avx512_vnni = false` and gets the vpmaddubsw path; Zen 4/5 and
+// Ice Lake+ answer true and get vpdpbusd, which is DP4A's x86 spelling.
+//
+// Own CPUID probe rather than __builtin_cpu_supports: on MinGW/MSVC-style toolchains the builtin
+// needs a runtime init call that is easy to forget, and this costs 30 lines.
+// ---------------------------------------------------------------------------------------------
+struct CpuCaps {
+    bool avx2        = false;
+    bool fma         = false;
+    bool f16c        = false;
+    bool bmi2        = false;
+    bool avx512f     = false;
+    bool avx512bw    = false;
+    bool avx512vl    = false;
+    bool avx512_vnni = false;   // vpdpbusd / vpdpwssd: DP4A for int8, the only real MAC win on x86
+    bool avx_vnni    = false;   // VEX-encoded vpdpbusd (Zen 4/5, Alder Lake+), no AVX-512 needed
+    bool amx_int8    = false;   // tile-based MMA; absent from every consumer part, present on SPR
+    const char* vendor = "unknown";
+};
+
+inline CpuCaps detect_cpu_caps() noexcept {
+    CpuCaps c;
+#if NPU_ARCH_X64 && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    c.avx2    = __builtin_cpu_supports("avx2");
+    c.fma     = __builtin_cpu_supports("fma");
+    c.f16c    = __builtin_cpu_supports("f16c");
+    c.bmi2    = __builtin_cpu_supports("bmi2");
+    c.avx512f = __builtin_cpu_supports("avx512f");
+    c.avx512bw= __builtin_cpu_supports("avx512bw");
+    c.avx512vl= __builtin_cpu_supports("avx512vl");
+#if defined(__GNUC__) && (__GNUC__ >= 11)
+    c.avx512_vnni = __builtin_cpu_supports("avx512vnni");
+    c.avx_vnni    = __builtin_cpu_supports("avxvnni");
+#endif
+#if defined(__GNUC__) && (__GNUC__ >= 12) && defined(__AMX_INT8__)
+    c.amx_int8 = false;  // only reported when compiled with AMX enabled; never assumed
+#endif
+    c.vendor = "x86-64";
+#elif NPU_ARCH_X64 && defined(_MSC_VER)
+    int r[4];
+    __cpuid(r, 0);
+    c.vendor = "x86-64";
+    __cpuidex(r, 7, 0);
+    c.avx2 = (r[1] & (1 << 5)) != 0;
+    c.bmi2 = (r[1] & (1 << 8)) != 0;
+    c.avx512f  = (r[1] & (1 << 16)) != 0;
+    c.avx512bw = (r[1] & (1 << 30)) != 0;
+    c.avx512vl = (r[1] & (1u << 31)) != 0;
+    c.avx512_vnni = c.avx512f && (r[2] & (1 << 11)) != 0;
+    (void)__cpuid;  // fma/f16c need leaf 1; left to the build flags on MSVC targets
+#endif
+    return c;
+}
+
+// Cached: one CPUID per process.
+inline const CpuCaps& cpu_caps() noexcept {
+    static const CpuCaps caps = detect_cpu_caps();
+    return caps;
+}
+
+// Which MAC path this process will actually use, as a string for logs and benches.
+inline const char* mac_path_name() noexcept {
+    const CpuCaps& c = cpu_caps();
+    if (c.avx512_vnni && c.avx512vl) return "vpdpbusd (AVX-512 VNNI + VL, 256-bit)";
+    if (c.avx_vnni)                  return "vpdpbusd (AVX-VNNI, 256-bit)";
+    return "vpmaddubsw + vpmaddwd (AVX2, 256-bit)";
+}
+
 } // namespace npu

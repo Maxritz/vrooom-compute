@@ -75,7 +75,6 @@ public:
         index_.clear();
         model_.close();
         aligned_free_bytes(act_pool_);   act_pool_ = nullptr;   act_pool_bytes_ = 0;
-        aligned_free_bytes(sweep_pool_); sweep_pool_ = nullptr; sweep_pool_bytes_ = 0;
         delete pool_;
         pool_ = nullptr;
         device_bytes_ = 0;
@@ -97,10 +96,12 @@ public:
     bool matvec(const std::string& name, const float* x, float* y) noexcept {
         const DeviceTensor* t = tensor(name);
         if (!t) return false;
-        ActQ8 a{};
-        if (!make_acts(t->cols, a)) return false;
-        quantize_acts(x, a, t->cols);
-        gemv_ternary(t->codes, t->scales, a, y, t->rows, t->cols, pool_);
+        const std::size_t nb = t->cols / QK_PTQ1_0;
+        Act128* a = make_acts128(t->cols);
+        if (!a) return false;
+        quantize_acts128(x, a, t->cols);
+        (void)nb;
+        gemm_ternary_act128(t->codes, t->scales, a, y, t->rows, t->cols, 1, pool_);
         return true;
     }
 
@@ -109,25 +110,12 @@ public:
                       float* y) noexcept {
         const DeviceTensor* t = tensor(name);
         if (!t || n_tokens == 0) return false;
-        const std::size_t nb = t->cols / QK8_0;
-        // Aligned scratch: quantized blocks must not be viewed through a byte buffer whose
-        // alignment the compiler is free to assume nothing about.
-        const std::size_t want = n_tokens * nb * (sizeof(BlockQ8_0) + sizeof(std::int32_t)) + CACHE_LINE;
-        if (act_pool_bytes_ < want) {
-            aligned_free_bytes(act_pool_);
-            act_pool_ = static_cast<std::uint8_t*>(aligned_alloc_bytes(want, CACHE_LINE));
-            act_pool_bytes_ = act_pool_ ? want : 0;
-            if (!act_pool_) return false;
-        }
-        std::memset(act_pool_, 0, want);
-        auto* blocks = reinterpret_cast<BlockQ8_0*>(act_pool_);
-        auto* sums   = reinterpret_cast<std::int32_t*>(act_pool_ + n_tokens * nb * sizeof(BlockQ8_0));
-        std::vector<ActQ8> acts(n_tokens);
-        for (std::size_t i = 0; i < n_tokens; ++i) {
-            acts[i] = ActQ8{blocks + i * nb, sums + i * nb};
-            quantize_acts(xs[i], acts[i], t->cols);
-        }
-        gemm_ternary(t->codes, t->scales, acts.data(), y, t->rows, t->cols, n_tokens, pool_);
+        const std::size_t nb = t->cols / QK_PTQ1_0;
+        multi_acts_.assign(n_tokens * nb, Act128{});
+        for (std::size_t i = 0; i < n_tokens; ++i)
+            quantize_acts128(xs[i], multi_acts_.data() + i * nb, t->cols);
+        gemm_ternary_act128(t->codes, t->scales, multi_acts_.data(), y, t->rows, t->cols, n_tokens,
+                            pool_, nb);
         return true;
     }
 
@@ -138,8 +126,12 @@ public:
         const DeviceTensor* t = tensor(name);
         LmHeadResult res;
         if (!t) return res;
-        ActQ8 a{};
-        if (!make_acts(t->cols, a)) return res;
+        const std::size_t nb32 = t->cols / QK8_0;
+        if (head_acts_.size() < nb32) {
+            head_acts_.assign(nb32, BlockQ8_0{});
+            head_sums_.assign(nb32, 0);
+        }
+        ActQ8 a{head_acts_.data(), head_sums_.data()};
         quantize_acts(x, a, t->cols);
         if (!screened) {
             lm_head_full(t->codes, t->scales, a, logits, t->rows, t->cols, pool_);
@@ -153,35 +145,21 @@ public:
         return res;
     }
 
-    // One decode step's worth of matvecs as a single batched dispatch. `act_for` fills the
-    // activation for a tensor (call quantize_acts inside it), `out_for` returns its output.
+    // One decode step's worth of matvecs. `act_for` quantizes the activation for a tensor into the
+    // device-provided Act128 buffer (nb entries), `out_for` returns its output.
+    //
+    // This used to be a single batched command set over ActQ8; the wide activation group
+    // (gemm_ternary_act128) then measured faster than the batch it replaced, so the batch is gone
+    // and the sweep is a plain series of dispatches -- see TERNARY_REPORT.md section 5.
     template <class ActFn, class OutFn>
     void sweep(ActFn&& act_for, OutFn&& out_for) {
-        std::size_t total_blocks = 0;
-        for (auto& d : tensors_) total_blocks += d.cols / QK8_0;
-        if (total_blocks == 0) return;
-        const std::size_t want = total_blocks * (sizeof(BlockQ8_0) + sizeof(std::int32_t)) + CACHE_LINE;
-        if (sweep_pool_bytes_ < want) {
-            aligned_free_bytes(sweep_pool_);
-            sweep_pool_ = static_cast<std::uint8_t*>(aligned_alloc_bytes(want, CACHE_LINE));
-            sweep_pool_bytes_ = sweep_pool_ ? want : 0;
-            if (!sweep_pool_) return;
+        for (auto& d : tensors_) {
+            const std::size_t nb = d.cols / QK_PTQ1_0;
+            Act128* a = make_acts128(d.cols);
+            if (!a) return;
+            act_for(d, a, nb);
+            gemm_ternary_act128(d.codes, d.scales, a, out_for(d), d.rows, d.cols, 1, pool_);
         }
-        std::memset(sweep_pool_, 0, want);
-        auto* blocks = reinterpret_cast<BlockQ8_0*>(sweep_pool_);
-        auto* sums   = reinterpret_cast<std::int32_t*>(sweep_pool_ + total_blocks * sizeof(BlockQ8_0));
-        sweep_acts_.assign(tensors_.size(), ActQ8{});
-        jobs_.clear();
-        jobs_.reserve(tensors_.size());
-        std::size_t off = 0;
-        for (std::size_t i = 0; i < tensors_.size(); ++i) {
-            auto& d = tensors_[i];
-            sweep_acts_[i] = ActQ8{blocks + off, sums + off};
-            off += d.cols / QK8_0;
-            act_for(d, sweep_acts_[i]);
-            jobs_.push_back(TernaryJob{d.codes, d.scales, &sweep_acts_[i], out_for(d), d.rows, d.cols});
-        }
-        gemv_ternary_batch(jobs_.data(), jobs_.size(), pool_);
     }
 
     std::size_t sample(float* logits, std::size_t n, const SampleParams& p, Rng& rng) noexcept {
@@ -194,22 +172,18 @@ public:
     // Continuous batching over this device: the batcher needs only the measured sweep cost, which
     // npu_batch_bench fits from real sweeps (defaults are that fit on a 2-thread Zen 3 VM).
     ContinuousBatcher make_batcher(std::size_t max_batch, std::size_t prefill_chunk = 64,
-                                   SweepCost cost = SweepCost{35.6, 22.4}) const noexcept {
+                                   SweepCost cost = SweepCost{26.7, 10.5}) const noexcept {
         return ContinuousBatcher(max_batch, prefill_chunk, cost);
     }
 
     WorkerPool* pool() const noexcept { return pool_; }
 
 private:
-    bool make_acts(std::size_t cols, ActQ8& out) noexcept {
-        const std::size_t nb = cols / QK8_0;
-        if (nb == 0) return false;
-        if (act_scratch_.size() < nb) {
-            act_scratch_.assign(nb, BlockQ8_0{});
-            act_sums_.assign(nb, 0);
-        }
-        out = ActQ8{act_scratch_.data(), act_sums_.data()};
-        return true;
+    Act128* make_acts128(std::size_t cols) noexcept {
+        const std::size_t nb = cols / QK_PTQ1_0;
+        if (nb == 0) return nullptr;
+        if (act128_scratch_.size() < nb) act128_scratch_.assign(nb, Act128{});
+        return act128_scratch_.data();
     }
 
     GGUFModel    model_;
@@ -219,16 +193,14 @@ private:
     std::unordered_map<std::string, std::size_t> index_;
     std::size_t  device_bytes_ = 0;
 
-    std::vector<BlockQ8_0> act_scratch_;
-    std::vector<std::int32_t> act_sums_;
+    std::vector<Act128>  act128_scratch_;
+    std::vector<Act128>  multi_acts_;
     std::uint8_t* act_pool_ = nullptr;
     std::size_t   act_pool_bytes_ = 0;
+    std::vector<BlockQ8_0> head_acts_;
+    std::vector<std::int32_t> head_sums_;
     std::vector<float> head_scratch_;
     std::vector<float> sample_scratch_;
-    std::vector<TernaryJob> jobs_;
-    std::vector<ActQ8> sweep_acts_;
-    std::uint8_t* sweep_pool_ = nullptr;
-    std::size_t   sweep_pool_bytes_ = 0;
     NGramDrafter drafter_{3, 5};
 };
 

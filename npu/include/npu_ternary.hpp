@@ -81,6 +81,33 @@ void gemm_ternary(const std::uint8_t* codes, const std::uint16_t* scales,
                   const ActQ8* acts, float* y, std::size_t rows, std::size_t cols,
                   std::size_t n_tokens, WorkerPool* pool = nullptr) noexcept;
 
+// ---- per-128 activation quantization (needed to fold four planes into one convert) -----------
+//
+// The shipped ActQ8 keeps one scale per 32 activations, which forces one convert + one fused
+// multiply per 32 weights. Widening the activation group to the ternary block (128 weights) lets
+// all four planes share one convert -- and, on a CPU with vpdpbusd, lets four vpdpbusd accumulate
+// into one integer register. Both are worth real time only together, so they share a layout.
+struct alignas(32) Act128 {
+    std::int8_t  q[128];
+    float        scale = 0.0f;
+    std::int32_t sum   = 0;   // sum of q[], for the {-1} bias the packed codes carry
+};
+
+void quantize_acts128(const float* x, Act128* out, std::size_t cols) noexcept;
+
+// y[t * rows + r] = W[r] . x[t], with activations in the Act128 layout. Uses vpdpbusd (DP4A) when
+// the CPU has it and the AVX2 vpmaddubsw fold otherwise: one API, two instruction selections,
+// picked once at load time. `acts` holds nt * (cols/128) entries, token-major.
+// `act_stride` is the number of Act128 entries between tokens (0 = cols/128, the packed case);
+// pass a wider stride when activations are quantized once for several column counts.
+void gemm_ternary_act128(const std::uint8_t* codes, const std::uint16_t* scales,
+                         const Act128* acts, float* y, std::size_t rows, std::size_t cols,
+                         std::size_t n_tokens, WorkerPool* pool = nullptr,
+                         std::size_t act_stride = 0) noexcept;
+
+// Which instruction the Act128 path will actually use on this CPU ("vpdpbusd" or "vpmaddubsw").
+const char* ternary_act128_isa() noexcept;
+
 // A batch of independent matvecs dispatched as ONE device command set: the workers pull
 // row tiles across tensor boundaries instead of every tensor paying its own dispatch.
 // This is the shape a decoder actually has per token -- a few hundred matvecs back to back.

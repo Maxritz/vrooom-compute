@@ -61,7 +61,8 @@ int main(int argc, char** argv) {
     // =========================================================================================
     // 1. one sweep, N tokens
     // =========================================================================================
-    std::printf("-- one weight sweep, N tokens through it --\n");
+    std::printf("-- one weight sweep, N tokens through it (%s, %zu-wide activation group) --\n",
+                ternary_act128_isa(), QK_PTQ1_0);
     std::printf("   (a sweep is the decode floor: 1 token per sweep = no speculation)\n");
 
     std::vector<double> sweep_ms(kMTokens + 1, 0.0);
@@ -69,24 +70,20 @@ int main(int argc, char** argv) {
         std::vector<double> times;
         for (int rep = 0; rep < 5; ++rep) {
             // activations: one per token, quantized once, reused by every tensor
-            std::vector<ActQ8> acts(nt);
-            std::vector<std::vector<BlockQ8_0>> ab(nt);
-            std::vector<std::vector<std::int32_t>> as(nt);
+            const std::size_t stride = max_cols / QK_PTQ1_0;
+            std::vector<Act128> acts(nt * stride);
             std::vector<float> xs(nt * max_cols);
             for (std::size_t t = 0; t < nt; ++t) {
                 std::uint32_t s = seed_src[t];
                 for (std::size_t i = 0; i < max_cols; ++i) xs[t * max_cols + i] = sane_random(s);
             }
-            for (std::size_t t = 0; t < nt; ++t) {
-                ab[t].resize(max_cols / QK8_0);
-                as[t].resize(max_cols / QK8_0);
-                acts[t] = ActQ8{ab[t].data(), as[t].data()};
-                quantize_acts(xs.data() + t * max_cols, acts[t], max_cols);
-            }
+            for (std::size_t t = 0; t < nt; ++t)
+                quantize_acts128(xs.data() + t * max_cols, acts.data() + t * stride, max_cols);
             const Clock::time_point t0 = Clock::now();
             for (const auto& d : dev.tensors()) {
                 std::vector<float> y(d.rows * nt);
-                gemm_ternary(d.codes, d.scales, acts.data(), y.data(), d.rows, d.cols, nt, &pool);
+                gemm_ternary_act128(d.codes, d.scales, acts.data(), y.data(), d.rows, d.cols, nt,
+                                    &pool, stride);
             }
             if (rep > 0) times.push_back(ms_since(t0));
         }
