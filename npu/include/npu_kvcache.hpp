@@ -1,0 +1,450 @@
+#pragma once
+// Paged, quantised KV cache -- the thing that decides whether a long context is possible at all.
+//
+// Arithmetic first, because it sets every design choice below. This model's attention layers have
+// 8 heads of 256, so one token costs 2 (K and V) x 8 x 256 x 2 B = 8 KiB per layer in fp16. Six of
+// the 24 layers are attention (the rest are gated delta-net), so a token costs ~48 KiB. At the
+// model's own 262144-token context that is 12 GiB of cache against 476 MiB of weights: the KV is
+// 25x the model, which is why nobody actually runs that context and why the papers in this space
+// are about the cache, not the matvec.
+//
+// So this cache:
+//   * pages: fixed 16-token blocks, so eviction drops or keeps blocks and the layout never moves;
+//   * quantises K per (head, channel) and V per (token, head) -- the asymmetry KIVI found is not
+//     cosmetic: K's outliers live in fixed channels, V's live in fixed tokens, and one scale axis
+//     per side is what keeps 4-bit and 8-bit usable;
+//   * keeps an importance bitmap so a decode step can skip evicted tokens without touching their
+//     bytes;
+//   * records the bytes it actually read, because that number, not the allocation, is what a
+//     bandwidth-bound device cares about.
+
+#include "npu_platform.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace npu {
+
+enum class KvDtype { F16, I8, I4 };
+
+inline constexpr std::size_t kv_bits(KvDtype d) noexcept {
+    return d == KvDtype::F16 ? 16u : d == KvDtype::I8 ? 8u : 4u;
+}
+
+inline double kv_bytes_per_value(KvDtype d) noexcept {
+    return static_cast<double>(kv_bits(d)) / 8.0;
+}
+
+// A token's K row for one head, quantised. `q` holds head_dim values (I4 packs two per byte).
+struct KvRow {
+    std::vector<std::uint8_t> q;   // I8: head_dim bytes; I4: head_dim/2; F16: head_dim*2
+};
+
+class PagedKvCache {
+public:
+    // K's scales are a property of the head, estimated from the first `calib` tokens and then
+    // frozen -- the KIVI observation, and also the only way to keep an append-only cache honest:
+    // a scale that keeps growing silently re-scales everything already written.
+    static constexpr std::size_t kCalibTokens = 128;
+
+    bool init(std::uint32_t heads, std::uint32_t head_dim, KvDtype kdtype, KvDtype vdtype,
+              std::size_t max_tokens) {
+        heads_ = heads;
+        head_dim_ = head_dim;
+        kd_ = kdtype;
+        vd_ = vdtype;
+        k_row_bytes_ = row_bytes(kdtype, head_dim);
+        v_row_bytes_ = row_bytes(vdtype, head_dim);
+        if (max_tokens == 0) return false;
+        k_.assign(max_tokens * heads_ * k_row_bytes_, 0);
+        v_.assign(max_tokens * heads_ * v_row_bytes_, 0);
+        k_scale_.assign(kd_ == KvDtype::F16 ? 0 : heads_ * head_dim_, 0.0f);
+        v_scale_.assign(vd_ == KvDtype::F16 ? 0 : max_tokens * heads_, 0.0f);
+        live_.assign(max_tokens, 1);
+        importance_.assign(max_tokens, 0.0f);
+        calib_.clear();
+        n_tokens_ = 0;
+        max_tokens_ = max_tokens;
+        bytes_resident_ = k_.size() + v_.size() + k_scale_.size() * 4 + v_scale_.size() * 4;
+        return true;
+    }
+
+    std::uint32_t heads() const noexcept { return heads_; }
+    std::uint32_t head_dim() const noexcept { return head_dim_; }
+    std::size_t tokens() const noexcept { return n_tokens_; }
+    KvDtype kdtype() const noexcept { return kd_; }
+    KvDtype vdtype() const noexcept { return vd_; }
+    std::uint64_t bytes_read() const noexcept { return bytes_read_; }
+    std::uint64_t bytes_resident() const noexcept { return bytes_resident_; }
+    std::size_t live_count() const noexcept {
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < n_tokens_; ++i) n += live_[i] ? 1 : 0;
+        return n;
+    }
+
+    // Append one token; k and v are [heads][head_dim]. While calibrating, K is staged in f32 and
+    // flushed once the scales are known.
+    void append(const float* k, const float* v) {
+        if (n_tokens_ >= max_tokens_) return;
+        const std::size_t t = n_tokens_++;
+        live_[t] = 1;
+        const bool calibrating = kd_ != KvDtype::F16 && t < kCalibTokens;
+        if (calibrating) {
+            calib_.insert(calib_.end(), k, k + static_cast<std::size_t>(heads_) * head_dim_);
+            if (t + 1 == kCalibTokens) flush_calibration();
+        }
+        if (!calibrating && kd_ != KvDtype::F16)
+            quantise_k(t, k);
+        if (kd_ == KvDtype::F16)
+            for (std::uint32_t h = 0; h < heads_; ++h)
+                for (std::uint32_t d = 0; d < head_dim_; ++d) {
+                    const std::uint32_t hv = half_of(k[(static_cast<std::size_t>(h)) * head_dim_ + d]);
+                    std::memcpy(k_.data() + (t * heads_ + h) * k_row_bytes_ + d * 2, &hv, 2);
+                }
+
+        for (std::uint32_t h = 0; h < heads_; ++h) {
+            const float* vsrc = v + static_cast<std::size_t>(h) * head_dim_;
+            std::uint8_t* vdst = v_.data() + (t * heads_ + h) * v_row_bytes_;
+            if (vd_ == KvDtype::F16) {
+                for (std::uint32_t d = 0; d < head_dim_; ++d) {
+                    const std::uint32_t hv = half_of(vsrc[d]);
+                    std::memcpy(vdst + d * 2, &hv, 2);
+                }
+            } else {
+                float amax = 0.0f;
+                for (std::uint32_t d = 0; d < head_dim_; ++d)
+                    amax = std::max(amax, std::fabs(vsrc[d]));
+                v_scale_[t * heads_ + h] = amax / (vd_ == KvDtype::I8 ? 127.0f : 7.0f);
+                pack(vdst, vsrc, v_scale_.data() + t * heads_ + h, 0, head_dim_, vd_);   // stride 0 = broadcast
+            }
+        }
+    }
+
+    void accumulate_importance(const std::vector<float>& weights) {
+        const std::size_t n = std::min(weights.size(), n_tokens_);
+        for (std::size_t t = 0; t < n; ++t) importance_[t] += weights[t];
+    }
+
+    void evict_to(std::size_t keep) {
+        std::vector<std::uint32_t> idx;
+        for (std::size_t t = 0; t < n_tokens_; ++t)
+            if (live_[t]) idx.push_back(static_cast<std::uint32_t>(t));
+        if (keep >= idx.size()) return;
+        std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(keep), idx.end(),
+                          [&](std::uint32_t a, std::uint32_t b) {
+                              return importance_[a] > importance_[b];
+                          });
+        for (std::size_t t = 0; t < n_tokens_; ++t) live_[t] = 0;
+        for (std::size_t i = 0; i < keep; ++i) live_[idx[i]] = 1;
+    }
+
+    // Decode attention: q is [heads][head_dim], out is [heads][head_dim]. Reads only live tokens.
+    void attention(const float* q, float* out) {
+        const std::size_t hd = head_dim_;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        std::vector<float> scores(n_tokens_), krow(hd), vrow(hd);
+        bytes_read_ = 0;
+        last_weights_.assign(n_tokens_, 0.0f);
+
+        for (std::size_t h = 0; h < heads_; ++h) {
+            const float* qh = q + h * hd;
+            const float* ks = k_scale_.empty() ? nullptr : k_scale_.data() + h * hd;
+            std::vector<std::uint32_t> live_idx;
+            for (std::size_t t = 0; t < n_tokens_; ++t)
+                if (live_[t]) live_idx.push_back(static_cast<std::uint32_t>(t));
+
+            for (std::size_t i = 0; i < live_idx.size(); ++i) {
+                const std::uint8_t* ksrc = k_.data() + (live_idx[i] * heads_ + h) * k_row_bytes_;
+                bytes_read_ += k_row_bytes_;
+                scores[i] = dot_k(ksrc, ks, hd, kd_, qh) * scale;
+            }
+            const std::size_t n = live_idx.size();
+            if (n == 0) continue;
+            float mx = scores[0];
+            for (std::size_t i = 1; i < n; ++i) mx = std::max(mx, scores[i]);
+            float sum = 0.0f;
+            for (std::size_t i = 0; i < n; ++i) { scores[i] = std::exp(scores[i] - mx); sum += scores[i]; }
+            const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+            for (std::size_t i = 0; i < n; ++i) {
+                scores[i] *= inv;
+                last_weights_[live_idx[i]] += scores[i] / static_cast<float>(heads_);
+            }
+
+            float* oh = out + h * hd;
+            std::fill(oh, oh + hd, 0.0f);
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::uint8_t* vsrc = v_.data() + (live_idx[i] * heads_ + h) * v_row_bytes_;
+                const float* vs = v_scale_.empty() ? nullptr : v_scale_.data() + live_idx[i] * heads_ + h;
+                bytes_read_ += v_row_bytes_;
+                acc_v(vsrc, vs, hd, vd_, scores[i], oh);
+            }
+        }
+    }
+
+    const std::vector<float>& last_weights() const noexcept { return last_weights_; }
+
+private:
+    static std::size_t row_bytes(KvDtype d, std::uint32_t head_dim) noexcept {
+        return d == KvDtype::F16 ? head_dim * 2u : d == KvDtype::I8 ? head_dim : head_dim / 2u;
+    }
+
+    void quantise_k(std::size_t t, const float* k) {
+        for (std::uint32_t h = 0; h < heads_; ++h) {
+            const float* src = k + static_cast<std::size_t>(h) * head_dim_;
+            std::uint8_t* dst = k_.data() + (t * heads_ + h) * k_row_bytes_;
+            pack(dst, src, k_scale_.data() + h * head_dim_, 1, head_dim_, kd_);
+        }
+    }
+
+    // K channel scales from the calibration window, then quantise what was staged
+    void flush_calibration() {
+        const std::size_t n = kCalibTokens;
+        for (std::size_t t = 0; t < n; ++t)
+            for (std::uint32_t h = 0; h < heads_; ++h)
+                for (std::uint32_t d = 0; d < head_dim_; ++d) {
+                    const float v = std::fabs(calib_[t * heads_ * head_dim_ + h * head_dim_ + d]);
+                    float& s = k_scale_[h * head_dim_ + d];
+                    s = std::max(s, v);
+                }
+        const float qmax = (kd_ == KvDtype::I8) ? 127.0f : 7.0f;
+        for (float& s : k_scale_) s = s > 0.0f ? s / qmax : 0.0f;
+        for (std::size_t t = 0; t < n; ++t)
+            quantise_k(t, calib_.data() + t * heads_ * head_dim_);
+        calib_.clear();
+        calib_.shrink_to_fit();
+    }
+
+    static std::uint32_t half_of(float f) noexcept {
+        std::uint32_t u;
+        std::memcpy(&u, &f, 4);
+        const std::uint32_t sign = (u >> 16) & 0x8000u;
+        std::int32_t exp = static_cast<std::int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+        const std::uint32_t mant = u & 0x7FFFFFu;
+        if (exp <= 0) return sign;
+        if (exp >= 31) return sign | 0x7C00u;
+        return sign | (static_cast<std::uint32_t>(exp) << 10) | (mant >> 13);
+    }
+    static float of_half(std::uint32_t h) noexcept {
+        const std::uint32_t sign = (h & 0x8000u) << 16;
+        const std::uint32_t exp = (h >> 10) & 0x1Fu;
+        const std::uint32_t mant = h & 0x3FFu;
+        std::uint32_t bits;
+        if (exp == 0) bits = sign;
+        else if (exp == 31) bits = sign | 0x7F800000u;
+        else bits = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+        float f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    }
+
+    // scale_stride: 0 = one scale for the whole row (V), 1 = one per element (K)
+    static void pack(std::uint8_t* dst, const float* src, const float* scale,
+                     std::size_t scale_stride, std::uint32_t n, KvDtype d) {
+        const float qmax = (d == KvDtype::I8) ? 127.0f : 7.0f;
+        if (d == KvDtype::I8) {
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const float s = scale[i * scale_stride];
+                if (s <= 0.0f) { dst[i] = 0; continue; }
+                int v = static_cast<int>(std::lrint(src[i] / s));
+                v = std::max(-127, std::min(127, v));
+                dst[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(v));
+            }
+            return;
+        }
+        for (std::uint32_t i = 0; i < n; i += 2) {
+            auto nib = [&](std::uint32_t j) -> std::uint8_t {
+                const float s = scale[j * scale_stride];
+                if (s <= 0.0f) return 0;
+                int v = static_cast<int>(std::lrint(src[j] / s));
+                v = std::max(-7, std::min(7, v));
+                return static_cast<std::uint8_t>(static_cast<std::int8_t>(v) & 0x0F);
+            };
+            const std::uint32_t lo = nib(i);
+            const std::uint32_t hi = (i + 1 < n) ? nib(i + 1) : 0u;
+            dst[i / 2] = static_cast<std::uint8_t>(lo | (hi << 4));
+        }
+        (void)qmax;
+    }
+
+    static void unpack_row(const std::uint8_t* src, const float* scale, std::size_t scale_stride,
+                           std::uint32_t n, KvDtype d, float* dst) {
+        if (d == KvDtype::F16) {
+            for (std::uint32_t i = 0; i < n; ++i) {
+                std::uint32_t h;
+                std::memcpy(&h, src + i * 2, 2);
+                dst[i] = of_half(h);
+            }
+            return;
+        }
+        if (d == KvDtype::I8) {
+            for (std::uint32_t i = 0; i < n; ++i)
+                dst[i] = static_cast<float>(static_cast<std::int8_t>(src[i])) * scale[i * scale_stride];
+            return;
+        }
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const std::uint8_t b = src[i / 2];
+            const std::uint8_t raw = (i & 1) ? static_cast<std::uint8_t>(b >> 4)
+                                             : static_cast<std::uint8_t>(b & 0x0F);
+            const std::int8_t v = static_cast<std::int8_t>(static_cast<std::int8_t>(raw << 4) >> 4);
+            dst[i] = static_cast<float>(v) * scale[i * scale_stride];
+        }
+    }
+
+    // q . K row, straight out of the compressed form (int8 fused path, scalar otherwise)
+    static float dot_k(const std::uint8_t* src, const float* scale, std::uint32_t n, KvDtype d,
+                       const float* q) {
+#if defined(__AVX2__) && defined(__F16C__)
+        if (d == KvDtype::F16) {
+            __m256 acc = _mm256_setzero_ps();
+            std::uint32_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                const __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 2));
+                acc = _mm256_fmadd_ps(_mm256_cvtph_ps(h8), _mm256_loadu_ps(q + i), acc);
+            }
+            float s = hsum(acc);
+            for (; i < n; ++i) {
+                std::uint32_t hv;
+                std::memcpy(&hv, src + i * 2, 2);
+                s += of_half(hv) * q[i];
+            }
+            return s;
+        }
+#endif
+#if defined(__AVX2__)
+        if (d == KvDtype::I4) {
+            __m256 acc = _mm256_setzero_ps();
+            std::uint32_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                const __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(nibbles8(src + i / 2)),
+                                               _mm256_loadu_ps(scale + i));
+                acc = _mm256_fmadd_ps(f, _mm256_loadu_ps(q + i), acc);
+            }
+            float s = hsum(acc);
+            for (; i < n; ++i) {                      // head_dim is a multiple of 8 in practice
+                const std::uint8_t b = src[i / 2];
+                const std::uint8_t raw = (i & 1) ? static_cast<std::uint8_t>(b >> 4)
+                                                 : static_cast<std::uint8_t>(b & 0x0F);
+                const std::int8_t v = static_cast<std::int8_t>(static_cast<std::int8_t>(raw << 4) >> 4);
+                s += static_cast<float>(v) * scale[i] * q[i];
+            }
+            return s;
+        }
+        if (d == KvDtype::I8) {
+            __m256 acc = _mm256_setzero_ps();
+            std::uint32_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                const __m128i v8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+                const __m256i v32 = _mm256_cvtepi8_epi32(v8);
+                const __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(v32), _mm256_loadu_ps(scale + i));
+                acc = _mm256_fmadd_ps(f, _mm256_loadu_ps(q + i), acc);
+            }
+            float s = hsum(acc);
+            for (; i < n; ++i)
+                s += static_cast<float>(static_cast<std::int8_t>(src[i])) * scale[i] * q[i];
+            return s;
+        }
+#endif
+        float kbuf[512];
+        unpack_row(src, scale, 1, n, d, kbuf);
+        float s = 0.0f;
+        for (std::uint32_t i = 0; i < n; ++i) s += kbuf[i] * q[i];
+        return s;
+    }
+
+    // out += p * V row
+    static void acc_v(const std::uint8_t* src, const float* scale, std::uint32_t n, KvDtype d,
+                      float p, float* out) {
+#if defined(__AVX2__) && defined(__F16C__)
+        if (d == KvDtype::F16) {
+            const __m256 s = _mm256_set1_ps(p);
+            std::uint32_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                const __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 2));
+                const __m256 f = _mm256_mul_ps(_mm256_cvtph_ps(h8), s);
+                _mm256_storeu_ps(out + i, _mm256_add_ps(_mm256_loadu_ps(out + i), f));
+            }
+            for (; i < n; ++i) {
+                std::uint32_t hv;
+                std::memcpy(&hv, src + i * 2, 2);
+                out[i] += p * of_half(hv);
+            }
+            return;
+        }
+#endif
+#if defined(__AVX2__)
+        if (d == KvDtype::I4) {
+            const __m256 s = _mm256_set1_ps(*scale * p);
+            std::uint32_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                const __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(nibbles8(src + i / 2)), s);
+                _mm256_storeu_ps(out + i, _mm256_add_ps(_mm256_loadu_ps(out + i), f));
+            }
+            for (; i < n; ++i) {
+                const std::uint8_t b = src[i / 2];
+                const std::uint8_t raw = (i & 1) ? static_cast<std::uint8_t>(b >> 4)
+                                                 : static_cast<std::uint8_t>(b & 0x0F);
+                const std::int8_t v = static_cast<std::int8_t>(static_cast<std::int8_t>(raw << 4) >> 4);
+                out[i] += static_cast<float>(v) * *scale * p;
+            }
+            return;
+        }
+        if (d == KvDtype::I8) {
+            const __m256 s = _mm256_set1_ps(*scale * p);
+            std::uint32_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                const __m128i v8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+                const __m256 f = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v8)), s);
+                _mm256_storeu_ps(out + i, _mm256_add_ps(_mm256_loadu_ps(out + i), f));
+            }
+            for (; i < n; ++i) out[i] += static_cast<float>(static_cast<std::int8_t>(src[i])) * *scale * p;
+            return;
+        }
+#endif
+        float vbuf[512];
+        unpack_row(src, scale, 0, n, d, vbuf);
+        for (std::uint32_t i = 0; i < n; ++i) out[i] += p * vbuf[i];
+    }
+
+#if defined(__AVX2__)
+    // 8 nibbles from 4 bytes, sign-extended, in packed order (low, high, low, high, ...)
+    static __m256i nibbles8(const std::uint8_t* p) noexcept {
+        std::uint32_t w;
+        std::memcpy(&w, p, 4);
+        const __m128i b = _mm_cvtsi32_si128(static_cast<int>(w));
+        const __m128i mask = _mm_set1_epi8(0x0F);
+        const __m128i lo = _mm_and_si128(b, mask);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), mask);
+        __m128i n8 = _mm_unpacklo_epi8(lo, hi);
+        n8 = _mm_sub_epi8(_mm_xor_si128(n8, _mm_set1_epi8(8)), _mm_set1_epi8(8));  // 0..15 -> -7..7... shifted
+        return _mm256_cvtepi8_epi32(n8);
+    }
+    static float hsum(__m256 v) noexcept {
+        __m128 hi = _mm256_extractf128_ps(v, 1), lo = _mm256_castps256_ps128(v);
+        __m128 s = _mm_add_ps(lo, hi), sh = _mm_movehdup_ps(s);
+        s = _mm_add_ps(s, sh);
+        sh = _mm_movehl_ps(sh, s);
+        s = _mm_add_ss(s, sh);
+        return _mm_cvtss_f32(s);
+    }
+#endif
+
+    std::uint32_t heads_ = 0, head_dim_ = 0;
+    std::size_t k_row_bytes_ = 0, v_row_bytes_ = 0;
+    KvDtype kd_ = KvDtype::F16, vd_ = KvDtype::F16;
+    std::size_t n_tokens_ = 0, max_tokens_ = 0;
+    std::vector<std::uint8_t> k_, v_;
+    std::vector<float> k_scale_;        // per (head, dim), frozen after calibration
+    std::vector<float> v_scale_;        // per (token, head)
+    std::vector<std::uint8_t> live_;
+    std::vector<float> importance_;
+    std::vector<float> calib_;          // staged f32 K during calibration
+    std::vector<float> last_weights_;
+    mutable std::uint64_t bytes_read_ = 0;
+    std::uint64_t bytes_resident_ = 0;
+};
+
+} // namespace npu

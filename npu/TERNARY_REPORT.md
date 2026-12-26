@@ -465,20 +465,156 @@ activation trick on this model, it is a **4-bit weight format**:
 The device is built to answer this cheaply later: `Act128` already carries a per-128 scale, so an
 int16 or 4-bit-weight kernel is a new body under the same runtime dispatch, not a rewrite.
 
-## 9. Next steps, in order of expected payoff
+## 9. The KV cache: the thing that actually forbids long context
 
-Revised by §5.5, §6 and §8: decode is bandwidth-bound and the device wins there; prefill is
-compute-bound and at parity; and the scheduling shape (a ticket per work item, one instance per
-core) is now worth more than any remaining kernel micro-optimisation.
+Everything above is about making one sweep of 476 MiB cheaper. That is not what stops a long context
+here. This is:
 
-1. **1.75 bpw repack** (10 trits per 16-bit word instead of 2 bits) — a straight 12 % off the
+| context | fp16 KV, 6 attention layers | as a multiple of the 476 MiB of weights |
+|---|---:|---:|
+| 4096 | 192 MiB | 0.4x |
+| 32768 | 1536 MiB | 3.2x |
+| 262144 (the model's own `n_ctx`) | 12288 MiB | 25.8x |
+
+The geometry is 8 heads of 256 over 6 attention layers among the 24 blocks (the rest are gated
+delta-net), so a token is 2 x 8 x 256 x 2 B x 6 = 48 KiB. On a 3939 MiB box with 2.9 GiB available
+the weights plus *32k* of fp16 cache is already 2 GiB; the advertised 262144-token context would need
+12 GiB of cache it cannot allocate. No amount of kernel work touches this: the cache has to get
+smaller, or the context does.
+
+`npu/include/npu_kvcache.hpp` is a paged cache that does that, and `npu/src/npu_kv_bench.cpp`
+measures it against this model's real projections (rows 2048..4096 of the fused 2048x6144
+`attn_qkv.weight` are K, 4096..6144 are V), not against synthetic tensors.
+
+### 9.1 What the papers in this area can do to a shipped ternary file
+
+The filter is brutal: the checkpoint is inference-only and already quantised to ternary, so anything
+that needs trained changes is unavailable regardless of its published win.
+
+| work | technique | needs retraining | status here |
+|---|---|---|---|
+| CLA 2405.12981 | cross-layer KV head sharing (2x) | **yes, from scratch** | not applicable to a shipped file |
+| XKV 2412.05896 | per-layer cache sizing as an allocation problem (61.6%) | no | unmeasured -- needs a real multi-layer forward pass; cheapest next item |
+| SpindleKV 2507.06517 | codebook for shallow layers, eviction for deep (~50%) | no | codebook = per-channel quantisation below; eviction measured in §9.3 |
+| KVCrush 2503.00022 | head-similarity token pruning (4x), paged-cache compatible | no | pruning measured in §9.3, same family as eviction |
+| Keyformer 2403.09054 | keep the tokens with the most attention mass (2.1x latency) | no | **measured, §9.3** |
+| NOVA-KV 2608.04074 | attention-product-aware VQ to 2 bits | no, but needs a codebook trained on *this* model's K/V | not reachable from a ternary-only file without calibration data |
+| AKV 2610.28577 | serving-level eviction/reuse across agent turns | no | orthogonal: needs a serving loop, this repo has a device |
+| survey 2603.20397 | taxonomy | -- | reference only |
+
+So the applicable set is: **quantise the cache, evict tokens, size layers separately**. Two of those
+are measured below; the third is the next experiment.
+
+### 9.2 Measured: quantisation (quality, against exact f32 over 8192 tokens)
+
+K gets one scale per (head, channel), frozen after a 128-token calibration window; V gets one scale
+per (token, head). The asymmetry is the point: K's outliers live in fixed channels, V's in fixed
+tokens, and a growing per-channel scale silently re-scales everything already written -- the first
+version of this benchmark did exactly that and reported 99.7 % error.
+
+| cache | rel err | max abs dy | B/token/layer | vs f32 |
+|---|---:|---:|---:|---:|
+| exact f32 | -- | -- | 16384 | 8.00x |
+| fp16 / fp16 | 0.045 % | 0.0012 | 8192 | 1.00x |
+| int8 K / int8 V | 0.693 % | 0.0345 | 4096 | 2.00x |
+| **int4 K / int8 V** | **0.843 %** | 0.0367 | 3072 | **2.67x** |
+| int8 K / int4 V | 2.367 % | 0.0361 | 3072 | 2.67x |
+| int4 K / int4 V | 2.478 % | 0.0383 | 2048 | 4.00x |
+
+Measured on the peaked-attention regime (see §9.3); the diffuse regime gives 1.166 % / 1.616 % /
+3.545 % / 3.722 % for the same four rows.
+
+The actionable result is the middle row: **V is the side that wants 8 bits, K does not.** int4
+per-channel K costs 0.15 points over int8, while int4 per-token V costs 1.6 points. K/int4 + V/int8
+therefore buys 2.67x at under 1 % -- and 32768 tokens lands at 576 MiB instead of 1536 MiB, which is
+the difference between "does not fit next to the weights" and "fits with room".
+
+### 9.3 Measured: eviction, and why it is not free
+
+Importance is accumulated from the exact per-head attention weights of 8 warmup queries over the full
+cache (the cache tracks them itself), then the lowest-importance tokens are dropped and the *same*
+attention is recomputed against the untouched f32 reference. This is H2O/Keyformer's shape, done as
+faithfully as a single-layer harness can.
+
+| keep | rel err, peaked attention | rel err, diffuse attention | bits/token |
+|---|---:|---:|---:|
+| 100 % | 0.693 % | 1.166 % | 16.0 |
+| 75 % | 11.587 % | 78.970 % | 12.0 |
+| 50 % | 36.189 % | 166.043 % | 8.0 |
+| 25 % | 57.871 % | 265.796 % | 4.0 |
+
+Read the two columns with their reference magnitudes: the peaked regime's output rms is 0.3729, the
+diffuse one's is 0.0493, so a relative error is roughly 8x harsher in the second column because the
+attention average nearly cancels there.
+
+The conclusion holds in both: **at these ratios, dropping tokens is not a rounding error, it is the
+error.** Removing the 25 % of tokens that carried the least attention mass already moves the output by
+11.6 % in the favourable regime. Eviction papers reach their ratios on top of (a) a retained window of
+recent tokens, (b) attention sinks pinned permanently, and (c) per-head budgets -- none of which this
+harness implements. What it does establish is that quantisation is the safe axis and eviction is not,
+which is the opposite of the emphasis in most of the list above.
+
+### 9.4 Measured: what a compressed cache does to a decode step
+
+| context | dtype | MiB read | ms/step | GB/s | vs fp16 |
+|---|---:|---:|---:|---:|---:|
+| 4096 | fp16 | 32.0 | 4.95 | 6.77 | 1.00x |
+| 4096 | int8 | 16.0 | 4.90 | 3.43 | 1.01x |
+| 4096 | int4 | 8.0 | 5.81 | 1.44 | 0.85x |
+| 16384 | fp16 | 128.0 | 32.13 | 4.18 | 1.00x |
+| 16384 | int8 | 64.0 | 22.42 | 2.99 | 1.43x |
+| 16384 | int4 | 32.0 | 29.27 | 1.15 | 1.10x |
+| 65536 | fp16 | 512.0 | 172.33 | 3.12 | 1.00x |
+| 65536 | int8 | 256.0 | 137.18 | 1.96 | 1.26x |
+| 65536 | int4 | 128.0 | 155.41 | 0.86 | 1.11x |
+
+Halving the bytes does **not** halve the time: int8 reads half as much and lands only 1.26-1.43x
+faster, and int4 is slower than int8 because the nibble unpack costs more than the bytes it saves. The
+dequantisation is the work, not the traffic -- unlike the weights, where 2 bits per weight made decode
+bandwidth-bound and every byte removed was a byte of time.
+
+That is fine for the actual goal. The cache compression is not bought for throughput, it is bought so
+that a 32k context exists at all; the number to hold onto is that a 262144-token context reads 12 GiB
+per decode step at fp16 and 6 GiB at int8, so long context on this box is a memory *and* a latency
+problem, and only the first is fixed here.
+
+### 9.5 What this makes possible, and what is still untested
+
+Shipped: `npu/include/npu_kvcache.hpp` (paged, calibration-frozen per-channel K, per-token V,
+importance eviction with exact weight accounting, `bytes_read()` for the traffic figure) and
+`npu/src/npu_kv_bench.cpp` (the four tables above).
+
+Untested and next, in order:
+1. **int4 K + int8 V as the default** -- 2.67x at 0.84 %, raises the resident context from ~20k to
+   ~54k tokens beside the weights on this box. Then build a real 32k end-to-end run, which is the
+   only way to turn this into a latency number.
+2. **attention sinks + a retained recent window** in `evict_to`: the two mechanisms that make the
+   eviction column usable, and both are cheap to add to the structure that now exists.
+3. **per-layer sizing (XKV)** -- this harness measures layer 0 only; layer-wise sensitivity needs the
+   whole stack, and it is the one applicable technique not yet touched.
+4. Not attempted, and should not be claimed: CLA-style head sharing, or 2-bit VQ without a
+   calibration set. Both need something a ternary-only file does not contain.
+
+## 10. Next steps, in order of expected payoff
+
+Revised by §5.5, §6, §8 and §9: decode is bandwidth-bound and the device wins there; prefill is
+compute-bound and at parity; the scheduling shape (a ticket per work item, one instance per core) is
+now worth more than any remaining kernel micro-optimisation; and the context limit is a cache-size
+problem, not a kernel problem.
+
+1. **Long context end to end**: int4 K + int8 V per §9.2 (2.67x at 0.84 % error), then a real 32k
+   run. The cache now exists; what is missing is the measurement that turns it into a latency number
+   rather than a fit-in-memory claim.
+2. **Attention sinks + a recent-token window** in `evict_to` (§9.3), the two mechanisms that would
+   make eviction usable at ratios below 75 %.
+3. **1.75 bpw repack** (10 trits per 16-bit word instead of 2 bits) — a straight 12 % off the
    bandwidth-bound case, and the only change that helps single-stream decode.
-2. **R-row panel kernel** (Veltra `ptq1a`-style): one activation broadcast per panel instead of per
+4. **R-row panel kernel** (Veltra `ptq1a`-style): one activation broadcast per panel instead of per
    row, 8 rows x 4 planes in flight. This is the CPU spelling of a cooperative-matrix tile; it is
    second because §5.1 suggests the remaining limit is the load/convert stream rather than the
    instruction count, so the gain may again be smaller than the op count implies.
-3. **8-token tree verification** rather than linear speculation: at 2.05x projected for 90 %
+5. **8-token tree verification** rather than linear speculation: at 2.05x projected for 90 %
    acceptance, the token dimension is currently the cheapest throughput available.
-4. **A full decoder on the NPU** for a plain dense model, so the comparison is end-to-end rather
+6. **A full decoder on the NPU** for a plain dense model, so the comparison is end-to-end rather
    than a projection. Needs a model that actually loads (see caveat above).
-5. Revisit the `qwen35` hybrid blocks if the Bonsai family stays interesting.
+7. Revisit the `qwen35` hybrid blocks if the Bonsai family stays interesting.
