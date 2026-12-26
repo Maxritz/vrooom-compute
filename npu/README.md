@@ -17,6 +17,7 @@ engine on a real ternary LLM.
 | `include/npu_draft.hpp` | `NGramDrafter` — prompt-lookup drafting, no model, no extra weights |
 | `include/npu_head.hpp` | screened output head: strided/contiguous preview, shortlist, exact fallback |
 | `include/npu_batch.hpp` | `ContinuousBatcher`: admission, chunked prefill, retire, `SweepCost` pricing |
+| `include/npu_sched.hpp` | `CoreScheduler`: static / atomic-ticket / SPSC-ring dispatch to per-core instances |
 | `include/npu_tune.hpp` | `probe()` device profile, `tune_prefetch_blocks`, `print_profile` |
 | `include/npu_device.hpp` | `NpuDevice`: open/close, matvec, matvec_multi, lm_head, sweep, sample, drafter |
 | `src/npu_bench.cpp` | smoke test + Q8_0/Q4_0 GEMV benchmark |
@@ -27,6 +28,8 @@ engine on a real ternary LLM.
 | `src/npu_isa_bench.cpp` | the ISA question: per-32 vs per-128 activation groups, `vpmaddubsw` vs `vpdpbusd` |
 | `src/npu_prefill_bench.cpp` | prefill (M = 1..512 tokens) and decode on the device, separately |
 | `src/npu_topology_bench.cpp` | grouped pool vs one instance per core, lockstep vs staggered pairs |
+| `src/npu_sched_bench.cpp` | scheduler dispatch: static split vs atomic tickets vs SPSC ring |
+| `src/npu_quant_bench.cpp` | activation quantisation error per scheme, plus the cost of 4-bit/rot4 |
 
 `NpuDevice::sweep_slice(slice, n_slices, act_for, out_for)` is the one-instance-per-core path: static
 row partition, no per-tensor barriers, only a per-layer slice exchange. Measured **1.25x** lower
@@ -109,3 +112,17 @@ weight stream and exclude attention/norm/SSM/sampling.
 Decode is bandwidth-bound and the device wins it; prefill is compute-bound, the device is at
 parity, and the CPU engine's AVX-512 build reaches 2.2× its own AVX2 prefill on this host — which
 is exactly the lever Zen 3 does not have. See `TERNARY_REPORT.md` §6.
+
+### Scheduler and quantisation, measured
+
+| dispatch (2 instances, 476 MiB sweep) | ms | tok/s | GB/s |
+|---|---:|---:|---:|
+| cooperating pool | 30.5 – 31.1 | 32.2 – 32.7 | 15.3 – 15.6 |
+| static split of the item list | 31.1 – 32.4 | 30.8 – 32.2 | 14.7 – 15.3 |
+| **atomic ticket per item** | **18.7 – 24.9** | **40.2 – 53.5** | **19.2 – 25.5** |
+| SPSC ring, 1x slices | 20.5 – 23.6 | 42.4 – 48.9 | 20.2 – 23.3 |
+
+Activation quantisation error vs exact f32, same ternary weights: int8 per 32 → 0.87 %,
+**int8 per 128 (shipping) → 1.67 %**, int16 per 128 → **0.006 %** at zero bandwidth cost.
+rot4 (rotation + 4-bit) cannot compose with ternary weights — a rotated ternary matrix is dense —
+so it is a 4-bit weight format: 2x the bytes, ~16 tok/s instead of 32.8. See `TERNARY_REPORT.md` §8.

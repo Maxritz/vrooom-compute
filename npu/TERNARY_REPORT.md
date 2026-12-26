@@ -389,11 +389,87 @@ The pattern is worth stating: every one of these projects' *big* wins (2.9x batc
 speculation — not from a faster matvec. On this device the matvec is within 8 % of the memory
 system, so the remaining upside is in that same direction, and it needs a decoder to hang it on.
 
-## 8. Next steps, in order of expected payoff
+## 8. A scheduler item per core, and what "safer quantization" actually costs
 
-Revised by §5.5 and §6: decode is bandwidth-bound and the device already wins there; prefill is
-compute-bound and the device is at parity, which is where a wider vector would pay if the target
-had one.
+### 8.1 The scheduler item is worth 1.45x, and only because it balances
+
+`npu_sched.hpp` adds `CoreScheduler` with the three dispatches a per-core device actually needs,
+all measured in `npu_sched_bench` (2 instances, 476 MiB per sweep, Zen 3 ISA):
+
+| dispatch | ms/sweep | tok/s | GB/s | item spread per instance |
+|---|---:|---:|---:|---|
+| cooperating pool (baseline) | 30.5 – 31.1 | 32.2 – 32.7 | 15.3 – 15.6 | 151 barriers |
+| static split of the item list | 31.1 – 32.4 | 30.8 – 32.2 | 14.7 – 15.3 | 151 / 151, unbalanced |
+| **atomic ticket counter** | **18.7 – 24.9** | **40.2 – 53.5** | **19.2 – 25.5** | 136 / 166, self-balanced |
+| ring (SPSC packets), 1x slices | 20.5 – 23.6 | 42.4 – 48.9 | 20.2 – 23.3 | 151 / 151 |
+| ring (SPSC packets), 8x slices | 32.5 – 46.7 | 21.4 – 30.8 | 10.2 – 14.7 | producer-bound |
+
+Three separate effects, and they are easy to confuse:
+
+1. **Deleting the barrier is most of it** — the pool pays 151 rendezvous per sweep.
+2. **Balancing is the rest of it.** A *static split of the item list* is no better than the pool,
+   because tensors are not equal work: `token_embd` alone is 27 % of the image. One ticket per item
+   fixes exactly that, at one contended cache line per item, and reaches **19–25 GB/s (78–100 % of
+   this box's raw-read ceiling)** with 136/166 item spread between the two cores.
+   Partitioning *within* each tensor (as `sweep_slice` does) is balanced by construction, which is
+   why it measured 1.25x while a static list split measures 1.0x.
+3. **The ring costs more than it is worth here.** At one slice per instance it is competitive
+   (20.5–23.6 ms); at eight slices the single producer thread becomes the bottleneck (32–47 ms,
+   with spins counted). It stays in the header for the case it is designed for — an item stream
+   from something slower than the cores — not for a fully resident weight sweep.
+
+`NpuDevice::sweep_dispatched(sched, slices_per_tensor, act_for, out_for)` is the wiring: per-instance
+activation scratch (no shared lines between cores), one ticket per item, results written per
+instance.
+
+### 8.2 The activation quantisation is now the accuracy floor, and int16 removes it for free
+
+`npu_quant_bench`, real `blk.0.ffn_up.weight`, 64 rows x 2048, activations with a 1 % heavy tail
+(the thing that makes per-group `amax` scaling expensive), error measured against an exact-f32
+activation reference with the *same* ternary weights:
+
+| activation scheme | rel RMS of y | max abs error | activation rel error |
+|---|---:|---:|---:|
+| int8, scale per 32 (the old path) | 0.873 % | 1.01 | 0.855 % |
+| **int8, scale per 128 (shipping)** | **1.673 %** | 3.01 | 1.498 % |
+| int8, per 128, clip at 4 sigma | 35.3 % | 51.3 | 35.8 % |
+| int8, per 128, clip at 3 sigma | 42.7 % | 60.1 | 43.4 % |
+| **int16, scale per 128** | **0.006 %** | 0.008 | 0.006 % |
+| int8, scale per 512 | 2.570 % | 3.13 | 2.374 % |
+
+Two things worth stating plainly:
+
+* **The 1.90x speed win in §5.1 was paid for in activation accuracy**: 0.87 % → 1.67 % relative
+  error, because widening the group to 128 lets one outlier set the scale for four sub-blocks.
+  Whether that matters end-to-end needs a decoder to measure; at the kernel level it is the number.
+* **int16 activations cost no bytes at all.** The whole activation stream is a few KiB per tensor
+  (`nb x 128 x 2 B` = 8 KB for a 6144-wide tensor) against 476 MiB of weights, so widening the
+  activation to int16 changes the sweep by ~0.001 % and drops the error to 0.006 %. If accuracy
+  ever becomes the problem, that is the fix: it costs instructions in the kernel, not bandwidth.
+* **Clipping is not "safer" here** — truncating at 3–4 sigma destroys 35–43 % of the signal,
+  because the outliers in this distribution carry information, not noise. A clipping parameter
+  tuned for noise-shaped tails would have been a 40 % accuracy regression dressed as a safety fix.
+
+### 8.3 rot4: right idea, wrong model format
+
+Rotation-based 4-bit quantisation (QuaRot / SpinQuant style) rests on `W x = (W H)(H^T x)`: rotate
+both sides so activation outliers spread out before quantising. With **ternary** weights it does not
+compose, because `W H` is dense — a rotated ternary matrix is not ternary, so rot4 is not an
+activation trick on this model, it is a **4-bit weight format**:
+
+* quality: unmeasurable from a file that only contains ternary weights (the source f32 weights are
+  gone), so no claim is made here;
+* cost: 4 bits per weight instead of 2, i.e. 476 MiB → 952 MiB per sweep. Decode is bandwidth-bound
+  at ~32.8 tok/s, so it lands at **~16 tok/s** — a 2x throughput loss for the whole engine.
+
+The device is built to answer this cheaply later: `Act128` already carries a per-128 scale, so an
+int16 or 4-bit-weight kernel is a new body under the same runtime dispatch, not a rewrite.
+
+## 9. Next steps, in order of expected payoff
+
+Revised by §5.5, §6 and §8: decode is bandwidth-bound and the device wins there; prefill is
+compute-bound and at parity; and the scheduling shape (a ticket per work item, one instance per
+core) is now worth more than any remaining kernel micro-optimisation.
 
 1. **1.75 bpw repack** (10 trits per 16-bit word instead of 2 bits) — a straight 12 % off the
    bandwidth-bound case, and the only change that helps single-stream decode.
