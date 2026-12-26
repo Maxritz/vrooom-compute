@@ -975,6 +975,23 @@ does. Two costs sit on that loop and neither is the unpack:
    Collapsing it needs integer accumulation across blocks with the per-block scale folded in as
    fixed point, then one float flush per row. Unmeasured, and the larger of the two.
 
+**Then the source's own comment redirects the effort again.** `gemm_ternary_act128` carries a note
+that the token tile inside the row loop *was already implemented and measured*: pp512 came out
+**1.86x slower**, because the M-token activation band is re-read once per row and at M=512 that band
+is 60x the weight bytes per row. So the "put the tokens inside" idea is settled -- it loses. What has
+never been tried is the other axis: **R>1 rows in the panel**, which is the opposite trade. Reading
+the sizes, that is where the traffic actually is:
+
+    per (row, weight block):  32 B of codes  +  NT x 160 B of Act128
+                              -> with NT=8 the activation loads are 40 YMM loads against ~11
+                                 arithmetic ops. The loop is load-bound, not ALU-bound.
+
+Row-panelling divides exactly that term by R, because one activation band serves R rows instead of
+one. The limit is registers: `acc[R][NT]` plus four plane registers in 16 YMM registers, so
+`R x NT <~ 12` -- (R=4, NT=2) or (R=2, NT=4), i.e. 4x amortisation of the activation loads at best,
+not 16x. Predicted 1.4-1.6x, unmeasured. The engine gets away with 16x8 on AVX-512, which has twice
+the registers and `vpdpbusd` to fold a whole plane into one accumulator.
+
 So the honest position after this detour: the 139 -> 308 GMAC/s gap is still open, the retile is still
 the lever, and the specific thing to build is the row-panelled loop with a per-row flush rather than a
 per-block one. Nothing in the report's §13 ordering changes; the estimate for step 1 is now 1.3-2.0x
