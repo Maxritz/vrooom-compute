@@ -26,6 +26,12 @@ engine on a real ternary LLM.
 | `src/npu_batch_bench.cpp` | measures the sweep, fits `SweepCost`, prices 1/2/4/8-stream batching |
 | `src/npu_isa_bench.cpp` | the ISA question: per-32 vs per-128 activation groups, `vpmaddubsw` vs `vpdpbusd` |
 | `src/npu_prefill_bench.cpp` | prefill (M = 1..512 tokens) and decode on the device, separately |
+| `src/npu_topology_bench.cpp` | grouped pool vs one instance per core, lockstep vs staggered pairs |
+
+`NpuDevice::sweep_slice(slice, n_slices, act_for, out_for)` is the one-instance-per-core path: static
+row partition, no per-tensor barriers, only a per-layer slice exchange. Measured **1.25x** lower
+decode latency and 22.5 GB/s of weight stream (92 % of this box's raw-read ceiling) versus 18.8 GB/s
+for the cooperating pool.
 
 Build (no cmake needed for the benchmarks):
 

@@ -29,7 +29,12 @@ struct DeviceTensor {
     std::uint16_t* scales = nullptr;
     std::size_t    rows = 0, cols = 0;
     std::size_t    bytes = 0;
+    bool           split_alloc = false;   // owns its own buffers instead of a slice of the arena
 };
+
+inline std::size_t align_up(std::size_t v, std::size_t a = CACHE_LINE) noexcept {
+    return (v + a - 1) / a * a;
+}
 
 class NpuDevice {
 public:
@@ -45,32 +50,69 @@ public:
         pool_ = new WorkerPool(profile_.workers, pin_threads);
         if (!model_.open(gguf_path)) { close(); return false; }
 
+        // One arena for the whole image: every code block and every scale block lives in a single
+        // contiguous allocation, tensor after tensor, in load order.
+        //
+        // Measured honestly: this is NOT a speed win. Three alternating runs of the decode sweep
+        // gave M=1 31.1 ms split vs 33.3 ms arena and M=512 6471 ms vs 6336 ms -- both inside this
+        // box's noise. It stays because one region is what shared instances, mlock and NUMA
+        // placement need; the 302 allocations were not the bottleneck. NPU_IMAGE_SPLIT=1 restores
+        // the old per-tensor allocation for A/B.
+        const bool split_alloc = std::getenv("NPU_IMAGE_SPLIT") != nullptr;
+        std::vector<const GGUFTensor*> picked;
+        std::size_t total = 0;
         for (const auto& t : model_.tensors()) {
             if (t.type != GGMLType::PTQ1_0 || t.dims.size() != 2) continue;
+            picked.push_back(&t);
+            total += align_up(ternary_packed_bytes(t.dims[1], t.dims[0])) +
+                     align_up(ternary_scale_count(t.dims[1], t.dims[0]) * sizeof(std::uint16_t));
+        }
+        if (picked.empty()) return false;
+        if (!split_alloc) {
+            image_ = static_cast<std::uint8_t*>(aligned_alloc_bytes(total + CACHE_LINE, CACHE_LINE));
+            if (!image_) return false;
+            image_bytes_ = total;
+            std::memset(image_, 0, total + CACHE_LINE);
+        }
+        std::size_t off = 0;
+        for (const GGUFTensor* tp : picked) {
+            const GGUFTensor& t = *tp;
             DeviceTensor d;
             d.name = t.name;
             d.rows = t.dims[1];
             d.cols = t.dims[0];
             const std::size_t cb = ternary_packed_bytes(d.rows, d.cols);
             const std::size_t sb = ternary_scale_count(d.rows, d.cols) * sizeof(std::uint16_t);
-            d.codes  = static_cast<std::uint8_t*>(aligned_alloc_bytes(cb + 64, CACHE_LINE));
-            d.scales = static_cast<std::uint16_t*>(aligned_alloc_bytes(sb + 64, CACHE_LINE));
-            if (!d.codes || !d.scales) return false;
+            if (split_alloc) {
+                d.codes  = static_cast<std::uint8_t*>(aligned_alloc_bytes(cb + CACHE_LINE, CACHE_LINE));
+                d.scales = static_cast<std::uint16_t*>(aligned_alloc_bytes(sb + 64, CACHE_LINE));
+                if (!d.codes || !d.scales) return false;
+            } else {
+                d.codes  = image_ + off;
+                off += align_up(cb);
+                d.scales = reinterpret_cast<std::uint16_t*>(image_ + off);
+                off += align_up(sb);
+            }
             pack_ternary_panels(static_cast<const BlockPTQ1_0*>(t.data), d.cols / QK_PTQ1_0,
                                 d.codes, d.scales, d.rows, d.cols, pool_);
             d.bytes = cb + sb;
+            d.split_alloc = split_alloc;
             index_[d.name] = tensors_.size();
             tensors_.push_back(d);
             device_bytes_ += d.bytes;
         }
-        return !tensors_.empty();
+        return true;
     }
 
     void close() noexcept {
         for (auto& d : tensors_) {
+            if (!d.split_alloc) continue;          // lives inside image_
             aligned_free_bytes(d.codes);
             aligned_free_bytes(d.scales);
         }
+        aligned_free_bytes(image_);
+        image_ = nullptr;
+        image_bytes_ = 0;
         tensors_.clear();
         index_.clear();
         model_.close();
@@ -83,6 +125,7 @@ public:
     // ---- info ------------------------------------------------------------------------------
     const NpuProfile& profile() const noexcept { return profile_; }
     std::size_t device_bytes() const noexcept { return device_bytes_; }
+    const std::uint8_t* image() const noexcept { return image_; }
     const std::vector<DeviceTensor>& tensors() const noexcept { return tensors_; }
     const GGUFModel& model() const noexcept { return model_; }
 
@@ -162,6 +205,41 @@ public:
         }
     }
 
+    // ---- per-core instances ------------------------------------------------------------------
+    //
+    // One instance per core instead of one instance with a cooperating pool. Each instance walks
+    // every tensor itself over a static row slice, so a decode step costs zero per-tensor barriers;
+    // that measured 1.36x lower latency than the grouped pool on 2 cores (npu_topology_bench),
+    // because the pool paid a rendezvous 151 times per sweep.
+    //
+    // The price is a cross-instance exchange between layers: `out_for` writes rows
+    // [r0, r1) of its tensor into an instance-local buffer, and after the sweep the engine must
+    // merge the slices (2048 floats per layer, not 476 MiB) before the next layer can run. Row
+    // ranges are given by slice_rows() so both sides agree.
+    static void slice_rows(const DeviceTensor& d, std::size_t slice, std::size_t n_slices,
+                           std::size_t& r0, std::size_t& r1) noexcept {
+        if (n_slices == 0) { r0 = 0; r1 = 0; return; }
+        r0 = d.rows * slice / n_slices;
+        r1 = d.rows * (slice + 1) / n_slices;
+        if (r1 > d.rows) r1 = d.rows;
+        if (r0 > r1) r0 = r1;
+    }
+
+    template <class ActFn, class OutFn>
+    void sweep_slice(std::size_t slice, std::size_t n_slices, ActFn&& act_for, OutFn&& out_for) {
+        for (auto& d : tensors_) {
+            std::size_t r0 = 0, r1 = 0;
+            slice_rows(d, slice, n_slices, r0, r1);
+            if (r1 <= r0) continue;
+            const std::size_t nb = d.cols / QK_PTQ1_0;
+            Act128* a = make_acts128(d.cols);
+            if (!a) return;
+            act_for(d, a, nb);
+            gemm_ternary_act128(d.codes + r0 * nb * kTernaryPackedBlockBytes, d.scales + r0 * nb,
+                                a, out_for(d), r1 - r0, d.cols, 1, nullptr);
+        }
+    }
+
     std::size_t sample(float* logits, std::size_t n, const SampleParams& p, Rng& rng) noexcept {
         sample_scratch_.resize(n);
         return sample_top(logits, n, p, rng, sample_scratch_.data());
@@ -192,6 +270,8 @@ private:
     std::vector<DeviceTensor> tensors_;
     std::unordered_map<std::string, std::size_t> index_;
     std::size_t  device_bytes_ = 0;
+    std::uint8_t* image_ = nullptr;
+    std::size_t   image_bytes_ = 0;
 
     std::vector<Act128>  act128_scratch_;
     std::vector<Act128>  multi_acts_;

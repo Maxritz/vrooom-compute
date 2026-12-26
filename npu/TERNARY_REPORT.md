@@ -305,7 +305,91 @@ every other symbol is AVX2/ymm. Those symbols are reachable only through a CPUID
 (`cpu_caps().avx512_vnni`), so on Zen 3 the path cannot be entered, and `NPU_ISA_AVX2=1` forces
 the fold even on hardware that has VNNI.
 
-## 7. Next steps, in order of expected payoff
+## 7. Instances, groups, and where the bytes go
+
+### 7.1 One NPU instance per core beats one instance over a worker pool
+
+`npu_topology_bench` runs the same weight sweep four ways, Zen 3 ISA only, 2 threads:
+
+| shape | ms/sweep | per-sequence tok/s | aggregate tok/s | logical GB/s |
+|---|---:|---:|---:|---:|
+| grouped pool, 1 token (what ships) | 25.3 | 39.6 | 39.6 | 18.8 |
+| grouped pool, 8 tokens | 117.1 | 8.5 | **68.3** | 4.1 |
+| **per-core instances, static row slices** | **21.2** | **47.1** | 47.1 | **22.5** |
+| two instances, two sequences, lockstep | 46.2 | 21.7 | 43.3 | 20.6 |
+| two instances, two sequences, staggered | 56.7 | 17.7 | 35.3 | 16.8 |
+
+Through the device API (`NpuDevice::sweep_slice`), same comparison: **grouped 28.4 ms vs per-core
+slices 22.6 ms → 1.25x**, reproduced at 1.19–1.36x across runs.
+
+Three things fall out of it, and only one of them is about adding cores:
+
+1. **The barrier was the cost.** A sweep is 151 `parallel_for` rendezvous; two instances that each
+   own a static row slice have none, and they push the weight stream to **22.5 GB/s — 92 % of this
+   box's measured 24.5 GB/s raw-read ceiling**, where the cooperating pool reaches 18.8 GB/s (77 %).
+   So yes: one instance per core, grouped, works better — but because it deletes synchronisation,
+   not because it adds compute.
+2. **Two instances running the same weights in lockstep share the cache.** Aligned: 952 MiB of
+   logical traffic in 46.2 ms. Staggered by half a sweep: 56.7 ms, i.e. **1.23x slower**. The
+   aligned pair is being served the same 476 MiB twice out of the last-level cache, so two
+   sequences cost ~1x the DRAM traffic — but they must walk the *same tensors at the same time*.
+   Any schedule that drifts loses it.
+3. **Aggregate throughput is still bounded by compute, not by instances.** Two instances give 43.3
+   tok/s aggregate; one instance carrying 8 tokens gives 68.3 tok/s. On 2 cores the token
+   dimension beats the instance dimension, because at 1 token/thread each core is compute-limited.
+   The two are additive only where compute per core exceeds bandwidth per socket — which is what a
+   many-core Zen 3 is, not this 2-vCPU box.
+
+Practical shape for the device, implemented as `NpuDevice::sweep_slice(slice, n_slices, ...)`:
+one instance per core, static row partition, instance-local activation scratch (no false sharing),
+and a **2048-float exchange per layer** between instances instead of per-tensor rendezvous. That
+last part is the honest cost: rows are independent, but the next layer needs the whole vector.
+
+### 7.2 The data-movement budget of a decode sweep
+
+476.3 MiB per sweep, and there is almost nothing in it to delete:
+
+| stream | bytes | share | removable? |
+|---|---:|---:|---|
+| packed ternary codes (2 bits/weight) | 448 MiB | 94.1 % | only by 1.75 bpw repacking (−12 %) |
+| fp16 block scales (1 per 128 weights) | 28 MiB | 5.9 % | mergeable into the code block (one stream instead of two), not removable |
+| activations (Act128, per token) | ~2.9 KiB / tensor | ~0 | already the narrowest quantisation that keeps quality |
+| outputs written | ~1.4 MiB / sweep | 0.3 % | required |
+
+Two data-movement experiments, both **negative**, both worth recording so nobody repeats them:
+
+* **Huge pages.** 476 MiB at 4 KiB is 122k pages, so TLB pressure was the obvious suspect.
+  `madvise(MADV_HUGEPAGE)` moved a 128.8 MiB sweep from 13.46 to 13.71 GB/s. Not a TLB problem;
+  the sweep is already a streaming pattern that the page-table walker keeps up with.
+* **One arena instead of 302 allocations.** Consolidating the image into a single contiguous
+  allocation measured 31.1 → 33.3 ms at M=1 and 6471 → 6336 ms at M=512, i.e. **noise**. It is kept
+  because one region is what shared instances, `mlock` and NUMA placement need — not for speed.
+
+What that leaves, in order: the 1.75 bpw repack (the only real byte cut available), merging the
+scale stream into the code block, and per-core instances for the barrier win.
+
+### 7.3 What was borrowed from the surrounding projects, and what it is worth here
+
+Verdicts below are against *this* device (AVX2-only, dense ternary, no decoder yet). "Measured"
+means it was implemented and timed on this box.
+
+| source | idea | verdict here |
+|---|---|---|
+| Veltra (`MrRetslav`) | multi-ISA kernel bodies + runtime dispatch; `SCREEN1_K1` head screening; 8-row panels | **measured**: dispatch pattern produced the 1.22–1.90x wide-act win; head screening reproduced as a negative on a 16-block row; panels still untried |
+| `numallama` | NUMA-aware placement, per-instance local buffers, first-touch | **measured, adapted**: per-core instances with instance-local scratch = 1.25x on decode. Node pinning untestable on 2 vCPUs |
+| `llama-modchip` | MoE expert cache, SF1Bit, route-cracked sparse decode | **infrastructure ready**: `gemv_ternary_batch(TernaryJob*, ...)` already schedules a sparse job list, which is the "stream only the winning experts" shape. Needs a MoE model to show a number |
+| `janas` | speculative drafts + streaming experts larger than RAM | draft half already measured (2.05x at 90 % acceptance); streaming half needs a model bigger than RAM |
+| `cpubrrr` | NEON/SME2 kernels | not portable: SME is ARM-only. The transferable principle (register-blocked int8 dots) is what §5.1 already measures on AVX2 |
+| `eLLM` | agent-level pipelining, prefix reuse | needs a decoder and a KV cache; our device has neither yet |
+| `MemVanta`, `quant.cpp`, `kimi-k3-in-c` | paged KV, lossless KV compression, on-disk weight streaming | all decode-side; valuable once a decoder exists, and all of them are about *cache/weights*, not about the matvec kernel |
+| `vla.simd`, `mojo-dllm` | plain tuned SIMD kernels; diffusion (parallel) decoding | `vla.simd` restates what this device already is. Diffusion decoding is another way to fill a weight pass with tokens — interesting, but needs a diffusion model |
+
+The pattern is worth stating: every one of these projects' *big* wins (2.9x batching, 7x context,
+80B in 32 GB) comes from **moving fewer bytes per token** — caches, sparsity, compression,
+speculation — not from a faster matvec. On this device the matvec is within 8 % of the memory
+system, so the remaining upside is in that same direction, and it needs a decoder to hang it on.
+
+## 8. Next steps, in order of expected payoff
 
 Revised by §5.5 and §6: decode is bandwidth-bound and the device already wins there; prefill is
 compute-bound and the device is at parity, which is where a wider vector would pay if the target
