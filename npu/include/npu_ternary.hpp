@@ -72,10 +72,11 @@ void gemv_ternary(const std::uint8_t* codes, const std::uint16_t* scales,
                   const ActQ8& acts, float* y,
                   std::size_t rows, std::size_t cols, WorkerPool* pool = nullptr) noexcept;
 
-// Same product, M activation columns at once: token-tiled so each weight byte is loaded
-// once and multiplied against kMTokens tokens before the next block. This is the prompt /
-// speculation-verify path (a GEMV loop would re-read the whole matrix per token).
-inline constexpr std::size_t kMTokens = 4;
+// Same product, M activation columns at once: every weight byte is loaded ONCE and
+// multiplied against all M tokens before the next block. This is the prompt path and, more
+// importantly, the speculative-verify path: a draft of M tokens costs one weight sweep, not M.
+// y is laid out y[token * rows + row].
+inline constexpr std::size_t kMTokens = 8;      // tokens served per weight pass
 void gemm_ternary(const std::uint8_t* codes, const std::uint16_t* scales,
                   const ActQ8* acts, float* y, std::size_t rows, std::size_t cols,
                   std::size_t n_tokens, WorkerPool* pool = nullptr) noexcept;

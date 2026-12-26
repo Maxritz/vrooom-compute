@@ -8,6 +8,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(npu_core STATIC
     src/npu_kernels_zen3.cpp
     src/npu_ternary_zen3.cpp
+    src/npu_head_zen3.cpp
+    src/npu_tune.cpp
 )
 target_include_directories(npu_core PUBLIC include)
 
@@ -33,3 +35,12 @@ target_link_libraries(npu_bench PRIVATE npu_core)
 # Ternary (PTQ1_0) path against a real .gguf: pack, verify, sweep.
 add_executable(npu_ternary_bench src/npu_ternary_bench.cpp)
 target_link_libraries(npu_ternary_bench PRIVATE npu_core)
+
+# Device-level benches: speculative/multi-token sweeps, output-head screening, continuous batching.
+foreach(bench npu_spec_bench npu_head_bench npu_batch_bench)
+    add_executable(${bench} src/${bench}.cpp)
+    target_link_libraries(${bench} PRIVATE npu_core)
+endforeach()
+# header-only device facade: no extra objects, but it needs the pool/platform headers
+target_link_libraries(npu_spec_bench PRIVATE npu_core)
+target_link_libraries(npu_batch_bench PRIVATE npu_core)

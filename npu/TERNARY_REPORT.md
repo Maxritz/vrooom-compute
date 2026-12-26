@@ -142,11 +142,78 @@ cores. Against the AVX-512 build it is behind, which is expected and is the hone
   downloaded as an end-to-end target for a full NPU engine and turned out to be **malformed** —
   it has `blk.N.ffn_norm.weight` but no `blk.N.attn_norm.weight`, so llama.cpp refuses it too.
 
-## 5. Next steps, in order of expected payoff
+## 5. Methods added on top of the sweep, and what each one measured
 
-1. **8-row panel layout** (`ptq1a`-style): one activation broadcast per 4 k shared by 8 rows instead
-   of 4 activation loads per row. This is the remaining 1.7× to the streaming ceiling.
-2. **Repack at 1.75 bpw** instead of 2 bpw (10 trits per 16-bit word) to stop paying 21 % extra bytes.
-3. **A full decoder on the NPU** for a plain dense model, so the comparison is end-to-end rather than
-   a projection. Needs a model that actually loads (see caveat above).
-4. Then revisit the `qwen35` hybrid blocks if the Bonsai family stays interesting.
+The sweep is the device's only real cost, so everything added since is either "carry more tokens
+per sweep" or "carry fewer bytes per token". Each method is a device-side primitive; none of them
+knows what a chat message is.
+
+| method | where | measured |
+|---|---|---|
+| `gemm_ternary`, N tokens per sweep | `npu_ternary.hpp` | 1 token 41.5 ms → 8 tokens 203.6 ms; marginal 23–25 ms/token |
+| `ContinuousBatcher` | `npu_batch.hpp`, `npu_batch_bench` | 8 streams vs 1: **1.17×** aggregate (12.5 → 14.6 tok/s) |
+| `SweepCost` fit | `npu_batch.hpp` | **base 35.6 ms + 22.4 ms per extra sequence** |
+| `lm_head_screened` | `npu_head.hpp`, `npu_head_bench` | 1.12–1.72× on time, but top-1 stops matching |
+| `NGramDrafter`, `accept_greedy_prefix`, `speculative_speedup` | `npu_draft.hpp`, `npu_sampling.hpp` | 100 % draft acceptance on a synthetic repeat (best case) |
+| `probe`, `tune_prefetch_blocks`, `print_profile` | `npu_tune.hpp` | picks workers + confirms the 192-block prefetch distance |
+| `NpuDevice::open/matvec/matvec_multi/lm_head/sweep/sample` | `npu_device.hpp` | 476.3 MiB device image built in 0.245 s |
+
+### 5.1 Multi-token sweeps are the only way up, and they saturate
+
+One sweep carrying N tokens costs 35.6 + 22.4·(N−1) ms; at N = 8 that is 195–204 ms, i.e. the
+marginal token is **63 % of the first**, not 10–20 %. Projected against a draft acceptance rate
+(`speculative_speedup`): accept 0.5 → 1.07×, 0.7 → 1.32×, 0.9 → 1.61×.
+
+### 5.2 The reason continuous batching gives 1.17× here and 2.93× in Veltra
+
+The same fit explains both. If a sweep were bandwidth-bound, each extra sequence would add ~0 ms
+and 8 streams would approach 8×; here it adds 22.4 ms. So:
+
+* 1.88 G ternary MACs in 22.4 ms = **84 G int8-MAC/s**. Two Zen 3 cores running the AVX2 scheme
+  (32 int8 MACs per `vpmaddubsw` + `vpmaddwd` pair) top out around 110 G MAC/s, so the kernel is
+  already at ~75 % of what this ISA can do arithmetically.
+* Crossover: 35.6 ms of bytes vs 22.4 ms of maths per token → **decode stops being bandwidth-bound
+  at ≈1.6 tokens per sweep.** Below that, bytes dominate; above it, maths does.
+
+This also re-reads the headline table honestly: the AVX-512+VNNI build's +49 % is not bandwidth,
+it is `vpdpbusd` halving the instruction count. Any further single-stream win on this device has to
+come from the same direction — fewer instructions per MAC — or from a 1.75 bpw repack for the
+bandwidth-bound batch-1 case, not from more rows of prefetch.
+
+### 5.3 Head screening: bytes saved, and where it does and does not pay
+
+`token_embd.weight` is 248 320 × 2048 — only **16 packed blocks per row**. `npu_head_bench`, 8
+random activations, shortlist 4096:
+
+| preview | bytes read | ms/token | speedup | top-1 == exact |
+|---|---:|---:|---:|---:|
+| exact head | 100 % | 8.22 | 1.00× | — |
+| contiguous 1/16 | 8 % | 5.52 | 1.49× | 5/8 |
+| contiguous 1/8 | 14 % | 8.22 | 1.00× | 2/8 |
+| contiguous 1/4 | 27 % | 8.75 | 0.94× | 6/8 |
+| strided 1/16 | 8 % | 4.77 | **1.72×** | 5/8 |
+| strided 1/8 | 14 % | 7.96 | 1.03× | 5/8 |
+| strided 1/4 | 27 % | 9.04 | 0.91× | 7/8 |
+
+Two lessons: level-1 cost is set by **how many cache lines a row's preview touches**, not by how
+many bytes it sums (a strided preview of 2 of 16 blocks still walks the row), and with 16 blocks
+there is nothing to average over, so the cheap previews rank rows wrongly. The exact head is
+therefore the default in `NpuDevice::lm_head`; screening stays as a measured, opt-in path — and it
+would need a wider row (a bigger model, or f16 weights) to be a win at all.
+
+## 6. Next steps, in order of expected payoff
+
+Revised by §5.2: the box is compute-bound past one token per sweep, so ordering by "fewer bytes"
+is wrong.
+
+1. **Fewer instructions per MAC.** On Zen 3 that means the widest int8 scheme AVX2 offers plus
+   folding the four per-block act scales into one (`madd`+`add` in int32, one convert per 128
+   weights instead of four). Estimated 10–20 % on the dominant term, and it is the only lever that
+   helps at every batch size.
+2. **1.75 bpw repack** (10 trits per 16-bit word) to stop paying 21 % extra bytes — this one only
+   matters at batch 1, where the sweep is genuinely bandwidth-bound.
+3. **8-row panel layout** (`ptq1a`-style) — still the right shape for bandwidth, but §5.2 caps its
+   payoff at the batch-1 case; do it after (1).
+4. **A full decoder on the NPU** for a plain dense model, so the comparison is end-to-end rather
+   than a projection. Needs a model that actually loads (see caveat above).
+5. Then revisit the `qwen35` hybrid blocks if the Bonsai family stays interesting.

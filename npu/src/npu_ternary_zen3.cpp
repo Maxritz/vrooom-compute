@@ -254,68 +254,117 @@ void gemv_ternary_batch(const TernaryJob* jobs, std::size_t n_jobs, WorkerPool* 
     else { WorkerContext dummy{}; run(0, total, dummy); }
 }
 
+namespace {
+
+// Multi-token matvec: one weight read for NT tokens (NT a compile-time constant so the token
+// loop unrolls and the accumulators stay in registers). This is what makes speculative
+// decoding pay -- the sweep that produced one token now produces NT.
+template <int NT>
+void gemm_ternary_nt_rows(const std::uint8_t* codes, const std::uint16_t* scales,
+                          const ActQ8* acts, float* y, std::size_t r0, std::size_t r1,
+                          std::size_t y_stride, std::size_t cols) noexcept {
+    const std::size_t nb128 = cols / QK_PTQ1_0;
+    if (nb128 == 0 || nb128 > 64 || r0 >= r1) return;
+    float bias[NT][64];
+    for (int t = 0; t < NT; ++t) activation_bias(acts[t], nb128, bias[t]);
+
+    for (std::size_t r = r0; r < r1; ++r) {
+        const std::uint8_t*  cbase = codes  + r * nb128 * kTernaryPackedBlockBytes;
+        const std::uint16_t* sbase = scales + r * nb128;
+        float sums[NT];
+#if NPU_ARCH_X64 && defined(__AVX2__)
+        const __m256i mask03 = _mm256_set1_epi8(0x03);
+        const __m256i ones   = _mm256_set1_epi16(1);
+        __m256 acc[NT];
+        float  bias_sum[NT];
+        for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); bias_sum[t] = 0.0f; }
+
+        for (std::size_t b = 0; b < nb128; ++b) {
+            prefetch_t0(cbase + (b + 192) * kTernaryPackedBlockBytes);
+            const __m256i v   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cbase + b * kTernaryPackedBlockBytes));
+            const float   dpt = f16_to_f32(sbase[b]);
+            const __m256  dv  = _mm256_set1_ps(dpt);
+            __m256 f[NT];
+            for (int t = 0; t < NT; ++t) f[t] = _mm256_setzero_ps();
+            // The code vectors depend only on the weights: decode once, reuse for every token.
+            for (int s = 0; s < 4; ++s) {
+                const __m256i c = _mm256_and_si256(_mm256_srli_epi16(v, 2 * s), mask03);
+                for (int t = 0; t < NT; ++t) {
+                    const BlockQ8_0& ab = acts[t].blocks[b * 4 + static_cast<std::size_t>(s)];
+                    const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab.qs));
+                    const __m256i q = _mm256_madd_epi16(_mm256_maddubs_epi16(c, a), ones);
+                    f[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), _mm256_broadcast_ss(&ab.scale), f[t]);
+                }
+            }
+            for (int t = 0; t < NT; ++t) {
+                acc[t] = _mm256_add_ps(acc[t], _mm256_mul_ps(f[t], dv));
+                bias_sum[t] += dpt * bias[t][b];
+            }
+        }
+        for (int t = 0; t < NT; ++t) sums[t] = hsum_f32(acc[t]) - bias_sum[t];
+#else
+        std::int8_t c[QK_PTQ1_0];
+        for (int t = 0; t < NT; ++t) sums[t] = 0.0f;
+        for (std::size_t b = 0; b < nb128; ++b) {
+            const std::uint8_t* cb = cbase + b * kTernaryPackedBlockBytes;
+            for (std::size_t j = 0; j < 32; ++j)
+                for (int s = 0; s < 4; ++s)
+                    c[s * 32 + j] = static_cast<std::int8_t>(((cb[j] >> (2 * s)) & 3u) - 1u);
+            const float dpt = f16_to_f32(sbase[b]);
+            for (int t = 0; t < NT; ++t) {
+                float blk = 0.0f;
+                for (int s = 0; s < 4; ++s) {
+                    const BlockQ8_0& ab = acts[t].blocks[b * 4 + static_cast<std::size_t>(s)];
+                    std::int32_t d32 = 0;
+                    for (std::size_t i = 0; i < QK8_0; ++i)
+                        d32 += static_cast<std::int32_t>(c[s * 32 + i]) * static_cast<std::int32_t>(ab.qs[i]);
+                    blk += ab.scale * static_cast<float>(d32);
+                }
+                sums[t] += dpt * blk;
+            }
+        }
+#endif
+        for (int t = 0; t < NT; ++t) y[static_cast<std::size_t>(t) * y_stride + r] = sums[t];
+    }
+}
+
+template <int NT>
+void dispatch_nt(const std::uint8_t* codes, const std::uint16_t* scales, const ActQ8* acts,
+                 float* y, std::size_t rows, std::size_t cols, WorkerPool* pool) noexcept {
+    if (pool && pool->size() > 1) {
+        pool->parallel_for(rows, [&](std::size_t r0, std::size_t r1, WorkerContext&) {
+            gemm_ternary_nt_rows<NT>(codes, scales, acts, y, r0, r1, rows, cols);
+        });
+    } else {
+        gemm_ternary_nt_rows<NT>(codes, scales, acts, y, 0, rows, rows, cols);
+    }
+}
+
+} // namespace
+
 void gemm_ternary(const std::uint8_t* codes, const std::uint16_t* scales,
                   const ActQ8* acts, float* y, std::size_t rows, std::size_t cols,
                   std::size_t n_tokens, WorkerPool* pool) noexcept {
-    if (n_tokens == 1) {
-        gemv_ternary(codes, scales, acts[0], y, rows, cols, pool);
-        return;
-    }
-    const std::size_t nb128 = cols / QK_PTQ1_0;
-    float bias[kMTokens][64];
-    for (std::size_t t = 0; t < n_tokens && t < 64; ++t) activation_bias(acts[t], nb128, bias[t]);
+    if (n_tokens == 0 || !acts || !y) return;
+    if (n_tokens == 1) { gemv_ternary(codes, scales, acts[0], y, rows, cols, pool); return; }
 
-    auto run = [&](std::size_t r0, std::size_t r1, WorkerContext&) {
-        for (std::size_t r = r0; r < r1; ++r) {
-            const std::uint8_t*  cbase = codes  + r * nb128 * kTernaryPackedBlockBytes;
-            const std::uint16_t* sbase = scales + r * nb128;
-            float sums[kMTokens] = {0};
-#if NPU_ARCH_X64 && defined(__AVX2__)
-            const __m256i mask03 = _mm256_set1_epi8(0x03);
-            const __m256i ones   = _mm256_set1_epi16(1);
-            __m256 acc[kMTokens];
-            float  bias_sum[kMTokens] = {0};
-            for (std::size_t t = 0; t < n_tokens; ++t) acc[t] = _mm256_setzero_ps();
-            for (std::size_t b = 0; b < nb128; ++b) {
-                if (b + 4 < nb128) prefetch_t0(cbase + (b + 192) * kTernaryPackedBlockBytes);
-                const __m256i v   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cbase + b * kTernaryPackedBlockBytes));
-                const float   dpt = f16_to_f32(sbase[b]);
-                for (int s = 0; s < 4; ++s) {
-                    const __m256i c = _mm256_and_si256(_mm256_srli_epi16(v, 2 * s), mask03);
-                    for (std::size_t t = 0; t < n_tokens; ++t) {
-                        const BlockQ8_0& ab = acts[t].blocks[b * 4 + static_cast<std::size_t>(s)];
-                        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab.qs));
-                        const __m256i p = _mm256_maddubs_epi16(c, a);
-                        const __m256i q = _mm256_madd_epi16(p, ones);
-                        acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), _mm256_set1_ps(ab.scale * dpt), acc[t]);
-                    }
-                }
-                for (std::size_t t = 0; t < n_tokens; ++t) bias_sum[t] += dpt * bias[t][b];
-            }
-            for (std::size_t t = 0; t < n_tokens; ++t) sums[t] = hsum_f32(acc[t]) - bias_sum[t];
-#else
-            for (std::size_t b = 0; b < nb128; ++b) {
-                const std::uint8_t* cb = cbase + b * kTernaryPackedBlockBytes;
-                const float dpt = f16_to_f32(sbase[b]);
-                for (int s = 0; s < 4; ++s) {
-                    for (std::size_t t = 0; t < n_tokens; ++t) {
-                        const BlockQ8_0& ab = acts[t].blocks[b * 4 + static_cast<std::size_t>(s)];
-                        std::int32_t d32 = 0;
-                        for (std::size_t j = 0; j < 32; ++j) {
-                            const std::int8_t code = static_cast<std::int8_t>(((cb[j] >> (2 * s)) & 3u) - 1u);
-                            d32 += static_cast<std::int32_t>(code) * static_cast<std::int32_t>(ab.qs[j]);
-                        }
-                        sums[t] += dpt * ab.scale * static_cast<float>(d32);
-                    }
-                }
-            }
-#endif
-            for (std::size_t t = 0; t < n_tokens; ++t) y[t * rows + r] = sums[t];
+    // More tokens than the register budget: they run as consecutive chunks of kMTokens, and
+    // y for chunk `base` starts at y + base * rows.
+    for (std::size_t base = 0; base < n_tokens; base += kMTokens) {
+        const std::size_t nt = (n_tokens - base < kMTokens) ? (n_tokens - base) : kMTokens;
+        const ActQ8* a  = acts + base;
+        float* const yc = y + base * rows;
+        switch (nt) {
+            case 2: dispatch_nt<2>(codes, scales, a, yc, rows, cols, pool); break;
+            case 3: dispatch_nt<3>(codes, scales, a, yc, rows, cols, pool); break;
+            case 4: dispatch_nt<4>(codes, scales, a, yc, rows, cols, pool); break;
+            case 5: dispatch_nt<5>(codes, scales, a, yc, rows, cols, pool); break;
+            case 6: dispatch_nt<6>(codes, scales, a, yc, rows, cols, pool); break;
+            case 7: dispatch_nt<7>(codes, scales, a, yc, rows, cols, pool); break;
+            case 8: dispatch_nt<8>(codes, scales, a, yc, rows, cols, pool); break;
+            default: gemv_ternary(codes, scales, a[0], yc, rows, cols, pool); break;
         }
-    };
-
-    if (pool && pool->size() > 1) pool->parallel_for(rows, run);
-    else { WorkerContext dummy{}; run(0, rows, dummy); }
+    }
 }
 
 void gemv_ternary_ref(const BlockPTQ1_0* W, const float* x, float* y,
