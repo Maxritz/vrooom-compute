@@ -124,6 +124,7 @@ void exact_attention(const std::vector<float>& K, const std::vector<float>& V, s
 struct QualityRow {
     const char* name;
     KvDtype k, v;
+    bool center;
 };
 
 void quality_report(const char* label, const std::vector<float>& K, const std::vector<float>& V,
@@ -137,12 +138,17 @@ void quality_report(const char* label, const std::vector<float>& K, const std::v
     std::printf("reference output rms = %.4f -- relative error is harsh where this is small,\n"
                 "because the attention average nearly cancels; read it next to max |dy|.\n", ref_rms);
 
+    // centered = quantise (value - per-channel mean); symmetric = quantise the value as it is.
+    // The Bonsai authors' KV-CACHE.md recommends centering for 4-bit, so both are measured.
     const QualityRow rows[] = {
-        {"fp16 K / fp16 V (baseline)", KvDtype::F16, KvDtype::F16},
-        {"int8 K per-channel / V per-token", KvDtype::I8, KvDtype::I8},
-        {"int4 K per-channel / V per-token", KvDtype::I4, KvDtype::I4},
-        {"int8 K / int4 V", KvDtype::I8, KvDtype::I4},
-        {"int4 K / int8 V", KvDtype::I4, KvDtype::I8},
+        {"fp16 K / fp16 V (baseline)", KvDtype::F16, KvDtype::F16, false},
+        {"int8 K / int8 V, centered", KvDtype::I8, KvDtype::I8, true},
+        {"int8 K / int8 V, symmetric", KvDtype::I8, KvDtype::I8, false},
+        {"int4 K / int8 V, centered", KvDtype::I4, KvDtype::I8, true},
+        {"int4 K / int8 V, symmetric", KvDtype::I4, KvDtype::I8, false},
+        {"int8 K / int4 V, centered", KvDtype::I8, KvDtype::I4, true},
+        {"int4 K / int4 V, centered", KvDtype::I4, KvDtype::I4, true},
+        {"int4 K / int4 V, symmetric", KvDtype::I4, KvDtype::I4, false},
     };
     std::printf("%-36s %10s %11s %14s %8s\n", "cache", "rel err", "max |dy|", "B/token/layer",
                 "vs f32");
@@ -151,7 +157,7 @@ void quality_report(const char* label, const std::vector<float>& K, const std::v
     for (const QualityRow& r : rows) {
         PagedKvCache c;
         if (!c.init(static_cast<std::uint32_t>(HEADS), static_cast<std::uint32_t>(HEAD_DIM), r.k, r.v,
-                    CTX))
+                    CTX, r.center))
             return;
         for (std::size_t t = 0; t < CTX; ++t) c.append(&K[t * HEADS * HEAD_DIM], &V[t * HEADS * HEAD_DIM]);
         c.attention(q, got.data());

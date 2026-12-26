@@ -51,8 +51,13 @@ public:
     // a scale that keeps growing silently re-scales everything already written.
     static constexpr std::size_t kCalibTokens = 128;
 
+    // mean_center: quantise (value - per-channel mean) instead of the value. For K this is exact
+    // and free -- the mean contributes q.m to every score in a head, which cancels in the softmax.
+    // For V it costs one vector add per head, because sum(p) = 1 gives out = sum(p.V') + m.
+    // The Bonsai KV-CACHE.md recommends this for 4-bit K; measured on this file it is neutral to
+    // slightly worse (see TERNARY_REPORT §9.6), so it defaults off and stays available to A/B.
     bool init(std::uint32_t heads, std::uint32_t head_dim, KvDtype kdtype, KvDtype vdtype,
-              std::size_t max_tokens) {
+              std::size_t max_tokens, bool mean_center = false) {
         heads_ = heads;
         head_dim_ = head_dim;
         kd_ = kdtype;
@@ -64,12 +69,18 @@ public:
         v_.assign(max_tokens * heads_ * v_row_bytes_, 0);
         k_scale_.assign(kd_ == KvDtype::F16 ? 0 : heads_ * head_dim_, 0.0f);
         v_scale_.assign(vd_ == KvDtype::F16 ? 0 : max_tokens * heads_, 0.0f);
+        center_ = mean_center && (kd_ != KvDtype::F16 || vd_ != KvDtype::F16);
+        k_mean_.assign(center_ && kd_ != KvDtype::F16 ? heads_ * head_dim_ : 0, 0.0f);
+        v_mean_.assign(center_ && vd_ != KvDtype::F16 ? heads_ * head_dim_ : 0, 0.0f);
+        scratch_.assign(head_dim, 0.0f);
         live_.assign(max_tokens, 1);
         importance_.assign(max_tokens, 0.0f);
-        calib_.clear();
+        kcalib_.clear();
+        vcalib_.clear();
         n_tokens_ = 0;
         max_tokens_ = max_tokens;
-        bytes_resident_ = k_.size() + v_.size() + k_scale_.size() * 4 + v_scale_.size() * 4;
+        bytes_resident_ = k_.size() + v_.size() + (k_scale_.size() + v_scale_.size() +
+                                                  k_mean_.size() + v_mean_.size()) * 4;
         return true;
     }
 
@@ -86,42 +97,22 @@ public:
         return n;
     }
 
-    // Append one token; k and v are [heads][head_dim]. While calibrating, K is staged in f32 and
-    // flushed once the scales are known.
+    // Append one token; k and v are [heads][head_dim]. During the calibration window both are
+    // staged in f32, then the means and scales are computed once and everything is quantised.
     void append(const float* k, const float* v) {
         if (n_tokens_ >= max_tokens_) return;
         const std::size_t t = n_tokens_++;
         live_[t] = 1;
-        const bool calibrating = kd_ != KvDtype::F16 && t < kCalibTokens;
-        if (calibrating) {
-            calib_.insert(calib_.end(), k, k + static_cast<std::size_t>(heads_) * head_dim_);
+        const std::size_t row = static_cast<std::size_t>(heads_) * head_dim_;
+        const bool calibrating = center_ || kd_ != KvDtype::F16 || vd_ != KvDtype::F16;
+        if (calibrating && t < kCalibTokens) {
+            kcalib_.insert(kcalib_.end(), k, k + row);
+            vcalib_.insert(vcalib_.end(), v, v + row);
             if (t + 1 == kCalibTokens) flush_calibration();
+            return;
         }
-        if (!calibrating && kd_ != KvDtype::F16)
-            quantise_k(t, k);
-        if (kd_ == KvDtype::F16)
-            for (std::uint32_t h = 0; h < heads_; ++h)
-                for (std::uint32_t d = 0; d < head_dim_; ++d) {
-                    const std::uint32_t hv = half_of(k[(static_cast<std::size_t>(h)) * head_dim_ + d]);
-                    std::memcpy(k_.data() + (t * heads_ + h) * k_row_bytes_ + d * 2, &hv, 2);
-                }
-
-        for (std::uint32_t h = 0; h < heads_; ++h) {
-            const float* vsrc = v + static_cast<std::size_t>(h) * head_dim_;
-            std::uint8_t* vdst = v_.data() + (t * heads_ + h) * v_row_bytes_;
-            if (vd_ == KvDtype::F16) {
-                for (std::uint32_t d = 0; d < head_dim_; ++d) {
-                    const std::uint32_t hv = half_of(vsrc[d]);
-                    std::memcpy(vdst + d * 2, &hv, 2);
-                }
-            } else {
-                float amax = 0.0f;
-                for (std::uint32_t d = 0; d < head_dim_; ++d)
-                    amax = std::max(amax, std::fabs(vsrc[d]));
-                v_scale_[t * heads_ + h] = amax / (vd_ == KvDtype::I8 ? 127.0f : 7.0f);
-                pack(vdst, vsrc, v_scale_.data() + t * heads_ + h, 0, head_dim_, vd_);   // stride 0 = broadcast
-            }
-        }
+        store_k(t, k);
+        store_v(t, v);
     }
 
     void accumulate_importance(const std::vector<float>& weights) {
@@ -182,6 +173,10 @@ public:
                 bytes_read_ += v_row_bytes_;
                 acc_v(vsrc, vs, hd, vd_, scores[i], oh);
             }
+            // V was stored as (v - mean); sum(p) = 1 over the live tokens, so adding the mean back
+            // once per head reconstructs the exact result of unconcentred V.
+            if (center_ && vd_ != KvDtype::F16)
+                for (std::size_t d = 0; d < hd; ++d) oh[d] += v_mean_[h * hd + d];
         }
     }
 
@@ -192,30 +187,88 @@ private:
         return d == KvDtype::F16 ? head_dim * 2u : d == KvDtype::I8 ? head_dim : head_dim / 2u;
     }
 
-    void quantise_k(std::size_t t, const float* k) {
+    void store_k(std::size_t t, const float* k) {
+        const std::size_t hd = head_dim_;
+        if (kd_ == KvDtype::F16) {
+            for (std::uint32_t h = 0; h < heads_; ++h)
+                for (std::uint32_t d = 0; d < hd; ++d) {
+                    const std::uint32_t hv = half_of(k[h * hd + d]);
+                    std::memcpy(k_.data() + (t * heads_ + h) * k_row_bytes_ + d * 2, &hv, 2);
+                }
+            return;
+        }
         for (std::uint32_t h = 0; h < heads_; ++h) {
-            const float* src = k + static_cast<std::size_t>(h) * head_dim_;
+            const float* src = k + static_cast<std::size_t>(h) * hd;
             std::uint8_t* dst = k_.data() + (t * heads_ + h) * k_row_bytes_;
-            pack(dst, src, k_scale_.data() + h * head_dim_, 1, head_dim_, kd_);
+            if (center_) {
+                for (std::uint32_t d = 0; d < hd; ++d) scratch_[d] = src[d] - k_mean_[h * hd + d];
+                pack(dst, scratch_.data(), k_scale_.data() + h * hd, 1, hd, kd_);
+            } else {
+                pack(dst, src, k_scale_.data() + h * hd, 1, hd, kd_);
+            }
         }
     }
 
-    // K channel scales from the calibration window, then quantise what was staged
+    void store_v(std::size_t t, const float* v) {
+        const std::size_t hd = head_dim_;
+        if (vd_ == KvDtype::F16) {
+            for (std::uint32_t h = 0; h < heads_; ++h)
+                for (std::uint32_t d = 0; d < hd; ++d) {
+                    const std::uint32_t hv = half_of(v[h * hd + d]);
+                    std::memcpy(v_.data() + (t * heads_ + h) * v_row_bytes_ + d * 2, &hv, 2);
+                }
+            return;
+        }
+        const float qmax = (vd_ == KvDtype::I8) ? 127.0f : 7.0f;
+        for (std::uint32_t h = 0; h < heads_; ++h) {
+            const float* src = v + static_cast<std::size_t>(h) * hd;
+            float* cen = scratch_.data();
+            float amax = 0.0f;
+            for (std::uint32_t d = 0; d < hd; ++d) {
+                cen[d] = center_ ? src[d] - v_mean_[h * hd + d] : src[d];
+                amax = std::max(amax, std::fabs(cen[d]));
+            }
+            v_scale_[t * heads_ + h] = amax / qmax;      // one scale per token, as V wants
+            pack(v_.data() + (t * heads_ + h) * v_row_bytes_, cen, v_scale_.data() + t * heads_ + h, 0,
+                 hd, vd_);
+        }
+    }
+
+    // Means and scales from the calibration window, then quantise what was staged. The means are
+    // frozen here for the same reason the K scales are: a statistic that keeps moving silently
+    // re-codes everything already written.
     void flush_calibration() {
         const std::size_t n = kCalibTokens;
-        for (std::size_t t = 0; t < n; ++t)
-            for (std::uint32_t h = 0; h < heads_; ++h)
-                for (std::uint32_t d = 0; d < head_dim_; ++d) {
-                    const float v = std::fabs(calib_[t * heads_ * head_dim_ + h * head_dim_ + d]);
-                    float& s = k_scale_[h * head_dim_ + d];
-                    s = std::max(s, v);
+        const std::size_t row = static_cast<std::size_t>(heads_) * head_dim_;
+        const float kq = (kd_ == KvDtype::I8) ? 127.0f : 7.0f;
+
+        if (kd_ != KvDtype::F16 && center_) {
+            for (std::size_t t = 0; t < n; ++t)
+                for (std::size_t i = 0; i < row; ++i) k_mean_[i] += kcalib_[t * row + i];
+            for (float& m : k_mean_) m /= static_cast<float>(n);
+        }
+        if (kd_ != KvDtype::F16) {
+            for (std::size_t t = 0; t < n; ++t)
+                for (std::size_t i = 0; i < row; ++i) {
+                    const float c = center_ ? kcalib_[t * row + i] - k_mean_[i] : kcalib_[t * row + i];
+                    float& s = k_scale_[i];
+                    s = std::max(s, std::fabs(c));
                 }
-        const float qmax = (kd_ == KvDtype::I8) ? 127.0f : 7.0f;
-        for (float& s : k_scale_) s = s > 0.0f ? s / qmax : 0.0f;
-        for (std::size_t t = 0; t < n; ++t)
-            quantise_k(t, calib_.data() + t * heads_ * head_dim_);
-        calib_.clear();
-        calib_.shrink_to_fit();
+            for (float& s : k_scale_) s = s > 0.0f ? s / kq : 0.0f;
+        }
+        if (vd_ != KvDtype::F16 && center_) {
+            for (std::size_t t = 0; t < n; ++t)
+                for (std::size_t i = 0; i < row; ++i) v_mean_[i] += vcalib_[t * row + i];
+            for (float& m : v_mean_) m /= static_cast<float>(n);
+        }
+        for (std::size_t t = 0; t < n; ++t) {
+            store_k(t, kcalib_.data() + t * row);
+            store_v(t, vcalib_.data() + t * row);
+        }
+        kcalib_.clear();
+        kcalib_.shrink_to_fit();
+        vcalib_.clear();
+        vcalib_.shrink_to_fit();
     }
 
     static std::uint32_t half_of(float f) noexcept {
@@ -441,7 +494,10 @@ private:
     std::vector<float> v_scale_;        // per (token, head)
     std::vector<std::uint8_t> live_;
     std::vector<float> importance_;
-    std::vector<float> calib_;          // staged f32 K during calibration
+    std::vector<float> k_mean_, v_mean_;   // per (head, channel), frozen after calibration
+    std::vector<float> scratch_;           // head_dim staging for centering
+    bool center_ = false;
+    std::vector<float> kcalib_, vcalib_;   // staged f32 K/V during calibration
     std::vector<float> last_weights_;
     mutable std::uint64_t bytes_read_ = 0;
     std::uint64_t bytes_resident_ = 0;

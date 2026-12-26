@@ -578,11 +578,80 @@ that a 32k context exists at all; the number to hold onto is that a 262144-token
 per decode step at fp16 and 6 GiB at int8, so long context on this box is a memory *and* a latency
 problem, and only the first is fixed here.
 
-### 9.5 What this makes possible, and what is still untested
+### 9.5 Cross-check against the model authors' own KV notes
+
+`Bonsai-demo/KV-CACHE.md` documents an experimental `BONSAI_KV4=1` path that stores the cache in
+Q4_0 instead of FP16: ~64 KiB/token -> ~18 KiB/token on the 27B, 3.5x, 100K context at 1.8 GiB
+instead of 6.3 GiB. Three things in it bear directly on the measurements above.
+
+**1. They call it a memory tool, not a speed tool** -- "decode is slightly slower than the default
+FP16 KV cache". That is the same finding as §9.4, reached independently and from the other direction:
+our int8 cache reads half the bytes and wins only 1.26-1.43x in time, and int4 is *slower* than int8.
+Two independent measurements agreeing that compressing the cache buys capacity, not throughput, is the
+most useful result in this section. Their 18 KiB/token against our 48 KiB/token is the same arithmetic
+on a larger model (more heads, more layers), not a discrepancy.
+
+**2. The mean-centering bias is implementable and exact.** They subtract a model-specific per-channel
+mean from K at cache-write time, calibrated once by `llama-kv-mean-center`, and note it is free
+because "one subtract when the cache is written" is the only cost. The reason it is free is stronger
+than that: for any per-channel constant vector m,
+
+    score_t = q . (K_t - m) = q.K_t - (q.m)
+
+and `q.m` is the same for every token in the head, so it cancels inside the softmax. Nothing has to be
+added back on the read side for K. For V it is also exact but not free of bookkeeping: since
+`sum(p) = 1` over the live tokens, `sum(p.(V_t - m)) + m = sum(p.V_t)`, so one vector add per head
+restores the true output. Both are implemented in `npu_kvcache.hpp` (`init(..., mean_center=true)`).
+
+**3. But on this file it does not pay.** Measured, both ways, same everything else:
+
+| cache | peaked attention | diffuse attention |
+|---|---:|---:|
+| int8 K/V, symmetric | **0.693 %** | 1.166 % |
+| int8 K/V, centered | 1.267 % | 1.159 % |
+| int4 K / int8 V, symmetric | **0.843 %** | 1.616 % |
+| int4 K / int8 V, centered | 1.471 % | 1.639 % |
+| int4 K / int4 V, symmetric | 2.478 % | 3.722 % |
+| int4 K / int4 V, centered | 2.371 % | 3.730 % |
+
+Centering buys 0.1 points at 4-bit and costs 0.6-0.8 points at 8-bit on this model. Their own doc says
+the bias is model-specific and must be rebuilt when the model changes, which is consistent with this:
+the technique is sound, the gain is a property of the particular K distribution, and the K projection
+here has little per-channel DC to remove. So the switch defaults **off**, is available to A/B per
+model, and the claim that gets made is the narrow one -- implemented, exact, and not a win here. One
+caveat worth stating: their calibration corpus is text, ours is synthetic activations, so this is "not
+reproduced in this harness", not "wrong".
+
+### 9.6 The other half, which the cache does not fix: putting the prompt in costs 110 s
+
+An 8K context also has to be *built* before it can be decoded, and `Bonsai-demo/PROMPT-CACHE.md` is
+about exactly that surface (`cache_prompt`, `--ctx-checkpoints`, `--cache-ram`, and the note that
+`--cache-reuse` is disabled for non-shiftable hybrid memory). Measured on this box, weights only,
+`npu_prefill_bench <model> 1 8192`:
+
+| prompt | passes of M=512 | time | ms/token | tok/s |
+|---|---:|---:|---:|---:|
+| 512 | 1 | 7.08 s | 13.82 | 72.3 |
+| 8192 | 16 | **110.0 s** | 13.43 | 74.4 |
+
+Sixteen passes take exactly 16x one pass, so prefill is linear in prompt length at this scale and the
+answer extends: a 32K prompt is ~440 s, and it is paid *every turn* unless the prefix is cached. That
+reframes the whole long-context problem: the KV cache decides whether a context fits, and prefix
+caching decides whether you can afford to have one at all. Two things make this model unusually good
+for prefix caching, and both come from the hybrid architecture -- 18 of the 24 blocks are gated
+delta-net, whose per-sequence state is **O(1) in context length**, so a checkpoint only has to capture
+state that does not grow: the 6 attention layers' cache plus a fixed-size recurrent state per layer.
+
+What is missing here is architectural rather than clever: this device executes tensors, not a layer
+graph, so there is no decoder whose state could be checkpointed. That is the same blocker as §10 item 6,
+and it now has a price attached to it -- 110 s per 8K prefix, per turn, until it exists.
+
+### 9.7 What this makes possible, and what is still untested
 
 Shipped: `npu/include/npu_kvcache.hpp` (paged, calibration-frozen per-channel K, per-token V,
-importance eviction with exact weight accounting, `bytes_read()` for the traffic figure) and
-`npu/src/npu_kv_bench.cpp` (the four tables above).
+optional exact mean-centering with the K cancellation and the V restore, importance eviction with
+exact weight accounting, `bytes_read()` for the traffic figure), `npu/src/npu_kv_bench.cpp` (the
+tables above) and a long-context mode in `npu/src/npu_prefill_bench.cpp` (`... <model> <reps> <tokens>`).
 
 Untested and next, in order:
 1. **int4 K + int8 V as the default** -- 2.67x at 0.84 %, raises the resident context from ~20k to
@@ -592,7 +661,9 @@ Untested and next, in order:
    eviction column usable, and both are cheap to add to the structure that now exists.
 3. **per-layer sizing (XKV)** -- this harness measures layer 0 only; layer-wise sensitivity needs the
    whole stack, and it is the one applicable technique not yet touched.
-4. Not attempted, and should not be claimed: CLA-style head sharing, or 2-bit VQ without a
+4. **Prefix checkpoints** (§9.6): 110 s per 8K prefix per turn is the largest number in this
+   section. Needs the decoder from §10 item 6 first.
+5. Not attempted, and should not be claimed: CLA-style head sharing, or 2-bit VQ without a
    calibration set. Both need something a ternary-only file does not contain.
 
 ## 10. Next steps, in order of expected payoff
@@ -617,4 +688,6 @@ problem, not a kernel problem.
    acceptance, the token dimension is currently the cheapest throughput available.
 6. **A full decoder on the NPU** for a plain dense model, so the comparison is end-to-end rather
    than a projection. Needs a model that actually loads (see caveat above).
-7. Revisit the `qwen35` hybrid blocks if the Bonsai family stays interesting.
+7. **Prefix checkpoints** (§9.6): keep the 6 attention layers' cache plus the O(1) delta-net state
+   across turns, so a repeated 8K prefix costs 0 instead of 110 s. Blocked on a real decoder.
+8. Revisit the `qwen35` hybrid blocks if the Bonsai family stays interesting.

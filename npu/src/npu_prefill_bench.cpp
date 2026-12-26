@@ -9,7 +9,11 @@
 // here (qwen35 hybrid) has no NPU decoder, so they are not implemented. Any comparison against a
 // full engine is therefore an upper bound for the device, with the gap being largest for prefill.
 //
-// usage: npu_prefill_bench <model.gguf> [reps=2]
+// usage: npu_prefill_bench <model.gguf> [reps=2] [long_context_tokens]
+//
+// The optional third argument re-runs the 512-token pass enough times to cover a long prompt, which
+// is the side of long context the KV cache does not fix: the cache decides whether the context fits,
+// prefill decides what it costs to put it there, and prefix reuse decides whether you pay it twice.
 
 #include "npu_device.hpp"
 #include "npu_platform.hpp"
@@ -132,6 +136,27 @@ int main(int argc, char** argv) {
         rows.push_back({M, t, t});
         std::printf("%5zu %10.2f %10.2f %12.3f %10.2f %12.1f\n", M, t, M * 1e3 / t, t / M,
                     image_mib / (t / 1e3) / 1e3, t / decode_ms);
+    }
+
+    // ---- long-context prefill: the cost of putting a prompt into the cache at all
+    if (argc > 3) {
+        const std::size_t total = static_cast<std::size_t>(std::strtoull(argv[3], nullptr, 10));
+        const std::size_t chunks = (total + kMaxTok - 1) / kMaxTok;
+        std::printf("\nlong-context prefill: %zu tokens as %zu passes of M=%zu\n", total, chunks,
+                    kMaxTok);
+        const double per = run(kMaxTok);
+        const Clock::time_point t0 = Clock::now();
+        double sum = 0.0;
+        for (std::size_t c = 0; c < chunks; ++c) sum += run(kMaxTok);
+        const double wall = ms_since(t0) / static_cast<double>(reps);   // run() already took the best
+        std::printf("  %6zu tokens : %8.1f s  (%6.2f ms/token, %5.1f tok/s)   [wall %.1f s]\n", total,
+                    sum / 1e3, sum / static_cast<double>(total),
+                    static_cast<double>(total) * 1e3 / sum, wall / 1e3);
+        std::printf("  one M=512 pass: %.2f ms; %zu passes scale linearly to %.1f s\n", per, chunks,
+                    sum / 1e3);
+        std::printf("  a second turn over the same prefix would pay 0 of that, which is what a prompt\n"
+                    "  cache buys -- and the 18 gated delta-net layers hold O(1) state per sequence,\n"
+                    "  so only the 6 attention layers' cache grows with the prefix.\n");
     }
 
     // the interesting ratios, stated once so nobody has to divide in their head
