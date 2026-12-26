@@ -954,6 +954,16 @@ device's pp128 came out 75.0 / 90.5 / 80.3 across three separate runs with every
 fixed (+-20 %), the engine's stayed inside 6 %. Conclusions are drawn from the ordering and the
 per-column ratios, not from any single cell.
 
+**The unpack is done per token, and hoisting it is worth 2.1x.** Measured
+(`npu/src/npu_unpack_bench.cpp`, same bytes, same ISA, only loop order differs): pulling the four
+2-bit plane extractions out of the token loop and holding them in registers while the tile's tokens
+run gives **1.80x at M=1, 2.73x at M=2, 2.17x at M=8, 1.89x at M=16** -- bit-identical output
+(rel 0.0), no format change, no extra memory. It wins even at M=1, which says part of the cost is
+codegen (reloading the code word and re-deriving planes inside the token loop), not just repeated
+work. The absolute rates in that bench are cache-resident and meaningless; only the ratios are the
+result. This is the concrete content of step 1 below: at 2.1x on a 139 GMAC/s ceiling, the device's
+prefill lands at ~290 GMAC/s, i.e. engine parity, from a loop reorder alone.
+
 What to copy, in order (the engine's source is the specification, and it is checked out next to the
 device kernels):
 
