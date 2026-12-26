@@ -16,6 +16,7 @@
 // prefill decides what it costs to put it there, and prefix reuse decides whether you pay it twice.
 
 #include "npu_device.hpp"
+#include "npu_gguf.hpp"
 #include "npu_platform.hpp"
 #include "npu_ternary.hpp"
 
@@ -25,6 +26,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <string>
 #include <vector>
 
 using namespace npu;
@@ -49,7 +52,18 @@ int main(int argc, char** argv) {
 
     NpuDevice dev;
     if (!dev.open(path, /*pin_threads=*/true)) {
-        std::fprintf(stderr, "cannot open %s\n", path);
+        // The device runs PTQ1_0 ternary only, so the useful message is which types the file has.
+        std::fprintf(stderr, "device: cannot map this model into a ternary image (%s)\n", path);
+        GGUFModel probe;
+        if (probe.open(path)) {
+            std::map<std::string, std::size_t> counts;
+            for (const auto& t : probe.tensors())
+                counts[ggml_type_name(t.type)] += 1;
+            std::fprintf(stderr, "device: tensor types present:");
+            for (const auto& [k, v] : counts) std::fprintf(stderr, " %s x%zu", k.c_str(), v);
+            std::fprintf(stderr, "\ndevice: requires ptq1_0 for every projected tensor\n");
+            probe.close();
+        }
         return 1;
     }
     WorkerPool pool(std::max<std::size_t>(1, dev.profile().workers), true);
